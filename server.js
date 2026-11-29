@@ -2346,6 +2346,39 @@ async function readMealDays(db, uid, week) {
   }
 }
 
+// Claims a display name that is unique on [scope].
+//
+// This used to read the ENTIRE district board and compare the names in memory,
+// which costs the most exactly where the feature matters — a big district, on
+// every sync. Board rows carry `nameKey` (the case- and punctuation-insensitive
+// form the app already compares by), so one equality query answers it.
+async function claimName(db, weekId, scope, uid, rawName) {
+  const entries = () =>
+    db
+      .collection('leaderboard')
+      .doc(weekId)
+      .collection('scopes')
+      .doc(scope)
+      .collection('entries');
+  const base = lb.publicName(rawName);
+  const takenByOther = async (candidate) => {
+    try {
+      const snap = await entries()
+        .where('nameKey', '==', lb.nameKey(candidate))
+        .get();
+      return snap.docs.some((d) => d.id !== uid);
+    } catch (_) {
+      // An unreadable board must not fail a sync; the plain name is used and the
+      // next sync tries again.
+      return false;
+    }
+  };
+  if (!(await takenByOther(base))) return base;
+  // The suffix is derived from the uid, so the same account always gets the
+  // same label and the board does not churn on every sync.
+  return lb.uniqueName(base, uid, [base]);
+}
+
 // Commit queued set/delete operations in chunks. A Firestore commit accepts at
 // most 500 operations, so anything larger is split instead of failing the whole
 // sync — the board cleanup below adds one delete per board the account left.
@@ -2465,6 +2498,9 @@ app.post('/steps/sync', requireAuth, rateLimit('/steps/sync'), async (req, res) 
       // A future day cannot have been walked yet: a phone whose clock is ahead
       // would otherwise pre-load the rest of the week.
       if (day > today) continue;
+      // A day that is more than a day old is final. Without this a modified
+      // app could keep topping up every past day of the week it liked.
+      if (lb.stepDayFrozen(day, today)) continue;
       // Every day has a plausible maximum. Today's grows with the elapsed
       // hours (`stepCeiling`); a past day is capped at a full day's walking.
       // This is the only path that writes step history without a board, so it
@@ -2603,24 +2639,35 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
     // steps and the client is the only source for it.
     const ceiling =
       key === today ? lb.stepCeiling() : lb.MAX_PAST_DAY_STEPS;
-    const claimed = lb.clampInt(
-      client.steps !== undefined ? client.steps : client.stepCount,
-      0,
-      200000
-    );
+    const storedForDay = stepLog[key] || 0;
+    // A day older than yesterday is FROZEN: its stored total is final and no
+    // client can raise it. An offline phone gets the whole following day to
+    // catch up; after that a modified app cannot go back and rewrite Tuesday.
+    const frozen = lb.stepDayFrozen(key, today);
+    const claimed = frozen
+      ? storedForDay
+      : lb.clampInt(
+          client.steps !== undefined ? client.steps : client.stepCount,
+          0,
+          200000
+        );
     // Keep the HIGHEST figure seen for the day. The sensor only counts up,
     // so a later sync reporting fewer steps (a reboot, a reinstall, a
     // client that started late) must not walk yesterday's points back.
-    const rawSteps = Math.min(
-      Math.max(claimed, stepLog[key] || 0),
-      ceiling
-    );
+    const rawSteps = Math.min(Math.max(claimed, storedForDay), ceiling);
     // The RAW total is what the account keeps: a free user who upgrades later
     // must see the steps already walked, not a history rewritten to 5,000.
     if (rawSteps > 0) stepLog[key] = rawSteps;
-    // What this week may be SCORED on. A free account is capped at 5,000 steps
-    // a day; the cap is applied to the score, never to the stored history.
-    const steps = stepCap == null ? rawSteps : Math.min(rawSteps, stepCap);
+    // What this week may be SCORED on. Two caps, neither of which touches the
+    // stored history: the plan's daily ceiling (a free account scores at most
+    // 5,000 steps), and MAX_SCORED_DAY_STEPS for everyone — 30,000 steps is
+    // already a very long day, and scoring the storage ceiling would let a
+    // doctored week buy the full movement bucket seven days running.
+    const steps = Math.min(
+      rawSteps,
+      lb.MAX_SCORED_DAY_STEPS,
+      stepCap == null ? Infinity : stepCap
+    );
     const weighedIn = client.weighIn === true || client.weighedIn === true;
     const calorieGoalMet =
       calorieTarget > 0 && mealsForDay.calories >= calorieTarget;
@@ -2725,24 +2772,10 @@ app.post(
           : typeof body.displayName === 'string' && body.displayName.trim()
             ? body.displayName
             : (meta && meta.name) || '';
-      let name = lb.publicName(claimedName);
+      const name = await claimName(db, week.week, scopes[2], uid, claimedName);
       // The picture rides with the row: the boards are read straight from
       // these documents by every other phone, so the avatar has to be in them.
       const avatar = lb.publicAvatar(body.avatar);
-      try {
-        const snap = await db
-          .collection('leaderboard')
-          .doc(week.week)
-          .collection('scopes')
-          .doc(scopes[2])
-          .collection('entries')
-          .get();
-        const taken = snap.docs
-          .filter((d) => d.id !== uid)
-          .map((d) => (d.data() || {}).name)
-          .filter((n) => typeof n === 'string');
-        name = lb.uniqueName(name, uid, taken);
-      } catch (_) {}
 
       // Persist the merged step history BEFORE the board write: a board that
       // survives without its steps would score zero tomorrow.
@@ -2779,6 +2812,9 @@ app.post(
           data: {
             uid,
             name,
+            // The comparison key for name uniqueness: one equality query can
+            // then answer "is this name taken?" without reading the board.
+            nameKey: lb.nameKey(name),
             avatar,
             points: weekPoints,
             week: week.week,
@@ -2921,20 +2957,62 @@ app.post('/leaderboard/leave', requireAuth, async (req, res) => {
     }
     const db = firestore.getDb();
     const week = lb.isoWeek().week;
-    try {
-      const scopesSnap = await db
-        .collection('leaderboard')
-        .doc(week)
-        .collection('scopes')
-        .get();
-      for (const doc of scopesSnap.docs) {
-        await firestore.del(
-          'leaderboard/' + week + '/scopes/' + doc.id + '/entries/' + uid
-        );
+    const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
+    const state = meta ? lb.stateKey(meta.stateKey) : null;
+    const district = meta ? lb.slug(meta.districtKey || '') : '';
+
+    // One batched delete, aimed at the boards this account could be on.
+    //
+    // This used to read EVERY scope in the week and then make one request per
+    // row, and it only ever cleaned the CURRENT week — last week's row (name
+    // and points included) stood until the 28-day cron. Now the account's own
+    // area tells us the three boards, the weeks still inside retention are
+    // covered, and the whole thing is one commit (chunked, see commitOps).
+    const weeks = [week];
+    for (let i = 1; i < 4; i++) {
+      weeks.push(lb.isoWeek(Date.now() - i * 7 * 86400000).week);
+    }
+    const ops = [];
+    if (state && district) {
+      for (const w of weeks) {
+        for (const scope of lb.boardsFor(state, district)) {
+          ops.push({
+            ref: db
+              .collection('leaderboard')
+              .doc(w)
+              .collection('scopes')
+              .doc(scope)
+              .collection('entries')
+              .doc(uid),
+            del: true,
+          });
+        }
       }
+    } else {
+      // Legacy meta without an area: the scope list is the only way to find the
+      // rows, and only the current week is enumerable cheaply.
+      try {
+        const scopesSnap = await db
+          .collection('leaderboard')
+          .doc(week)
+          .collection('scopes')
+          .get();
+        for (const doc of scopesSnap.docs) {
+          ops.push({ ref: doc.ref.collection('entries').doc(uid), del: true });
+        }
+      } catch (e) {
+        console.error(
+          '[leaderboard/leave] board read failed:',
+          e && e.message ? e.message : e
+        );
+        return res.status(503).json({ error: 'leaderboard_unavailable' });
+      }
+    }
+    try {
+      await commitOps(db, ops);
     } catch (e) {
       console.error(
-        '[leaderboard/leave] board read failed:',
+        '[leaderboard/leave] board delete failed:',
         e && e.message ? e.message : e
       );
       return res.status(503).json({ error: 'leaderboard_unavailable' });
@@ -2943,7 +3021,6 @@ app.post('/leaderboard/leave', requireAuth, async (req, res) => {
     // do) threw away the only server-side memory of the join, so a reinstall
     // could not tell "never joined" from "joined and left" and asked the user
     // to join again with an account that was already on the board.
-    const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
     await firestore.set(LEADERBOARD_META + '/' + uid, {
       ...(meta || {}),
       joined: false,
@@ -3728,27 +3805,14 @@ app.post('/profile/publish', requireAuth, rateLimit('/profile/publish'), async (
 
     // ── Display name, unique on the board it lands on ──────────────────────
     if (hasName) {
-      let name = lb.publicName(body.name);
-      if (onBoard) {
-        try {
-          // The same check as the sync, narrowed to the one board a clash can
-          // happen on. A failed read publishes the plain name rather than
-          // failing the rename.
-          const snap = await db
-            .collection('leaderboard')
-            .doc(week)
-            .collection('scopes')
-            .doc(scopes[2])
-            .collection('entries')
-            .get();
-          const taken = snap.docs
-            .filter((d) => d.id !== uid)
-            .map((d) => (d.data() || {}).name)
-            .filter((n) => typeof n === 'string');
-          name = lb.uniqueName(name, uid, taken);
-        } catch (_) {}
-      }
+      // The same check as the sync, narrowed to the one board a clash can
+      // happen on. A failed read publishes the plain name rather than failing
+      // the rename.
+      const name = onBoard
+        ? await claimName(db, week, scopes[2], uid, body.name)
+        : lb.publicName(body.name);
       fields.name = name;
+      fields.nameKey = lb.nameKey(name);
     }
 
     const batch = db.batch();
@@ -4950,8 +5014,9 @@ app.post('/account/delete', requireAuth, async (req, res) => {
       // Single documents. The safe helpers return false on failure instead of
       // throwing, so every result is checked.
       // `leaderboardMeta` holds the display name, area and join state;
-      // `stepLog` is the account's walking history. Both are personal data and
-      // neither is inside an `entries` collection, so both have to go here.
+      // `stepLog` is the account's walking history; `scanLog` is the per-day
+      // scan counts the score is paid against. All three are personal data and
+      // none is inside an `entries` collection, so all three have to go here.
       for (const col of [
         'habitData',
         'dietProfiles',
@@ -4961,6 +5026,7 @@ app.post('/account/delete', requireAuth, async (req, res) => {
         'recipes',
         'leaderboardMeta',
         'stepLog',
+        'scanLog',
         'friendIndex',
         'userIndex',
         'users',

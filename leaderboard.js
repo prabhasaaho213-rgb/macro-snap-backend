@@ -171,6 +171,19 @@ const MAX_PAST_DAY_STEPS = Math.min(
   MAX_DAILY_STEP_INPUT
 );
 
+// The most steps a day can contribute to the SCORE, for every plan. Storage
+// keeps what was plausibly walked (MAX_PAST_DAY_STEPS), but 30,000 steps is
+// already a very long day, and scoring the storage ceiling would let a
+// doctored week take the full movement bucket seven days running.
+const MAX_SCORED_DAY_STEPS = 30000;
+
+// A day is FINAL once the day after it has also ended (IST day keys): a phone
+// that was offline, or reinstalled, gets a full day to upload what it walked,
+// and after that no client can rewrite the past.
+function stepDayFrozen(day, today) {
+  return String(day) < addDays(today, -1);
+}
+
 function stepCeiling(now) {
   const shifted = istDate(now || Date.now());
   const minutes = shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
@@ -472,6 +485,7 @@ module.exports = {
   STEP_BASE_ALLOWANCE,
   STEP_PER_HOUR,
   MAX_PAST_DAY_STEPS,
+  MAX_SCORED_DAY_STEPS,
   DAILY_MAX,
   WEEK_MAX,
   STATE_KEYS,
@@ -481,6 +495,7 @@ module.exports = {
   stateKey,
   normalizeStepGoal,
   stepCeiling,
+  stepDayFrozen,
   dietTargetCalories,
   publicName,
   publicAvatar,

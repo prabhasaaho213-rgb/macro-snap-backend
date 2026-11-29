@@ -52,6 +52,19 @@ function collectionRef(path) {
       }
       return { docs, empty: docs.length === 0 };
     },
+    // Equality queries: the name-uniqueness check asks for one nameKey instead
+    // of reading the whole board.
+    where(field, op, value) {
+      return {
+        async get() {
+          const all = await collectionRef(path).get();
+          const docs = all.docs.filter(
+            (d) => op === '==' && (d.data() || {})[field] === value
+          );
+          return { docs, empty: docs.length === 0 };
+        },
+      };
+    },
   };
 }
 
@@ -315,6 +328,9 @@ test('a rename keeps the name unique on the board', async () => {
   store.set(`leaderboard/${WEEK}/scopes/${district}/entries/uid2`, {
     uid: 'uid2',
     name: 'Sanjay R',
+    // The comparison key the backend now queries by, instead of reading the
+    // whole board and comparing names in memory.
+    nameKey: lb.nameKey('Sanjay R'),
     points: 5,
     week: WEEK,
   });

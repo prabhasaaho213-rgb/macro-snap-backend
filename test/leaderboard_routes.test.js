@@ -571,28 +571,30 @@ test('the cleanup cron fails closed without the secret', async () => {
 // an account with no area — so a non-member's history died with the app data.
 
 test('steps/sync stores a non-member account\'s days and echoes them back', async () => {
+  const today = lb.todayKey();
+  const yesterday = lb.addDays(today, -1);
   const res = makeRes();
   await routes.post['/steps/sync'](
     makeReq({
       days: {
-        '2026-11-23': 8200,
-        '2026-11-24': 4100,
+        [yesterday]: 8200,
+        [today]: 4100,
         // Junk is dropped, not stored: a key that is not a day, and a
         // negative count, must never become history.
         notaday: 5,
-        '2026-11-22': -3,
+        [lb.addDays(today, -2)]: -3,
       },
     }),
     res
   );
   assert.equal(res.statusCode, 200);
   assert.deepEqual(res.body.stepDays, {
-    '2026-11-23': 8200,
-    '2026-11-24': 4100,
+    [yesterday]: 8200,
+    [today]: 4100,
   });
   assert.deepEqual(store.get('stepLog/uid1').days, {
-    '2026-11-23': 8200,
-    '2026-11-24': 4100,
+    [yesterday]: 8200,
+    [today]: 4100,
   });
 });
 
@@ -621,16 +623,57 @@ test('steps/sync caps a past day and ignores a future one', async () => {
 });
 
 test('steps/sync never lowers a stored day', async () => {
-  store.set('stepLog/uid1', { days: { '2026-11-24': 9000 } });
+  const today = lb.todayKey();
+  const yesterday = lb.addDays(today, -1);
+  store.set('stepLog/uid1', { days: { [yesterday]: 9000 } });
   const res = makeRes();
   await routes.post['/steps/sync'](
-    makeReq({ days: { '2026-11-24': 3000, '2026-11-23': 100 } }),
+    makeReq({ days: { [yesterday]: 3000, [today]: 100 } }),
     res
   );
   assert.deepEqual(res.body.stepDays, {
-    '2026-11-24': 9000,
-    '2026-11-23': 100,
+    [yesterday]: 9000,
+    [today]: 100,
   });
+});
+
+test('steps/sync ignores a day that is already final', async () => {
+  const today = lb.todayKey();
+  const old = lb.addDays(today, -3);
+  const res = makeRes();
+  await routes.post['/steps/sync'](makeReq({ days: { [old]: 30000 } }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.stepDays[old], undefined, 'a final day cannot be back-filled');
+});
+
+test('a frozen day keeps the steps it already stored', async () => {
+  const today = lb.todayKey();
+  const old = lb.addDays(today, -3);
+  store.set('stepLog/uid1', { days: { [old]: 4000 } });
+
+  const res = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({
+      stateKey: 'maharashtra',
+      districtKey: 'pune',
+      days: [{ dateKey: old, steps: 54000 }],
+    }),
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(store.get('stepLog/uid1').days[old], 4000);
+});
+
+test('a day\'s score is capped at 30,000 steps even for Pro', async () => {
+  const week = lb.isoWeek();
+  const monday = week.dates[0];
+  // The day after Monday: not frozen, and past enough that only the scoring
+  // cap applies.
+  const tuesday = lb.addDays(monday, 1);
+  const body = { days: [{ dateKey: monday, steps: 200000 }] };
+  const scored = await server._scoreWeekFacts(db, 'uid1', body, week, tuesday, null);
+  // 30,000 / 5,000 per award * 10 = 60, never the full 100 of the bucket.
+  assert.equal(scored.dayPoints[0].buckets.movement, 60);
 });
 
 test('steps/me returns the history a reinstall restores', async () => {
@@ -707,9 +750,10 @@ test('the cleanup cron deletes boards older than four weeks', async () => {
 test('the free step ceiling caps the score, not the stored history', async () => {
   const week = lb.isoWeek();
   const monday = week.dates[0];
-  // "Today" after the whole week, so the phone-clock ceiling never binds and
-  // this measures the plan's 5,000 cap and nothing else.
-  const afterWeek = lb.addDays(week.dates[6], 1);
+  // "Today" one day after Monday: the phone-clock ceiling is not the binding
+  // constraint and Monday is not frozen yet, so this measures the plan's 5,000
+  // cap and nothing else.
+  const afterWeek = lb.addDays(monday, 1);
   const body = { days: [{ dateKey: monday, steps: 20000 }] };
 
   const free = await server._scoreWeekFacts(
