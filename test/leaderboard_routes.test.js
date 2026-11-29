@@ -219,6 +219,8 @@ test('sync scores meals, habits and water from Firestore, not the client', async
   store.set('meals/m1', mealDoc(today + 'T09:00:00.000', 600));
   store.set('meals/m2', mealDoc(today + 'T13:00:00.000', 600));
   store.set('meals/m3', mealDoc(today + 'T20:00:00.000', 600));
+  // Meal points are paid against the server's own scan records.
+  store.set('scanLog/uid1', { days: { [today]: 3 } });
   store.set('habitData/uid1', {
     habits: [
       { completedDates: [today] },
@@ -282,6 +284,32 @@ test('client-claimed meals do not count when Firestore has none', async () => {
   assert.equal(res.statusCode, 200);
   // No meals, habits or water in Firestore → only the weigh-in scores.
   assert.equal(res.body.points, 5);
+});
+
+test('meal documents without a server scan score nothing', async () => {
+  const today = lb.todayKey();
+  for (const [i, hour] of [9, 13, 20].entries()) {
+    store.set(`meals/m${i}`, mealDoc(`${today}T${hour}:00:00.000`, 600));
+  }
+
+  // The app wrote three meals but the server never identified any food: a
+  // modified client could do exactly this to take the nutrition bucket.
+  const unbacked = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({ stateKey: 'maharashtra', districtKey: 'pune', days: [{ dateKey: today }] }),
+    unbacked
+  );
+  assert.equal(unbacked.statusCode, 200);
+  assert.equal(unbacked.body.points, 0);
+
+  // One real scan pays one meal, no matter how many documents exist.
+  store.set('scanLog/uid1', { days: { [today]: 1 } });
+  const backed = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({ stateKey: 'maharashtra', districtKey: 'pune', days: [{ dateKey: today }] }),
+    backed
+  );
+  assert.equal(backed.body.points, 10);
 });
 
 test('an absurd step count cannot exceed the daily cap', async () => {

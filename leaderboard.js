@@ -8,9 +8,13 @@
 // the Firestore rules deny all client writes to the board.
 //
 // Which facts are authoritative?
-//   * meals, habits, water — read from Firestore by the caller (the `meals`
-//     and `habitData` documents the app already mirrors), so the client cannot
-//     invent a count it did not log.
+//   * meals — paid against the server's own scan log (`scanLog/{uid}`), which
+//     only /analyze writes after a confident identification. The `meals`
+//     collection alone is NOT evidence: the app writes it, so a modified client
+//     could file three meals a day without scanning anything.
+//   * habits, water — read from the `habitData` document the app mirrors. These
+//     stay client-written (they are logged offline too), so the caps below are
+//     what limits them, not verification.
 //   * weigh-in, calorie goal — not stored server-side anywhere, so the client
 //     asserts them. Each is worth a fixed, small number of points and is
 //     hard-capped here, which is the difference that matters: the worst a

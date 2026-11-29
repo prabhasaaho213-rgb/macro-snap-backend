@@ -1033,6 +1033,74 @@ async function reserveScan({ uid, identifier, day }) {
   return { ok: true, used: null };
 }
 
+// ─── Server-side scan records ─────────────────────────────────────────────
+// One document per account: `days: { 'YYYY-MM-DD': count }`, written ONLY here,
+// after a scan returned a confident food identification. This is the evidence
+// the leaderboard pays meal points against, because a `meals` document is
+// writable by the app: a modified client could file three "meals" a day
+// without photographing anything and collect the full nutrition bucket.
+//
+// Pruned to the last 60 days, the same window as the step log — it is score
+// evidence, not history.
+const SCAN_LOG = 'scanLog';
+const SCAN_LOG_DAYS = 60;
+
+function pruneDayCounts(days) {
+  const kept = {};
+  for (const key of Object.keys(days)
+    .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k))
+    .sort()
+    .slice(-SCAN_LOG_DAYS)) {
+    kept[key] = days[key];
+  }
+  return kept;
+}
+
+// Counts one successful scan for [day]. Best-effort: a logged failure means a
+// meal may not score, never that the scan itself fails.
+async function recordScan({ uid, day }) {
+  if (!uid || !firestore.isEnabled()) return;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day || ''))) return;
+  const ref = firestore.getDb().collection(SCAN_LOG).doc(uid);
+  try {
+    const db = firestore.getDb();
+    await db.runTransaction(async (tx) => {
+      const doc = await tx.get(ref);
+      const days = { ...(((doc.exists ? doc.data() : {}) || {}).days || {}) };
+      days[day] = (Number(days[day]) || 0) + 1;
+      tx.set(ref, { days: pruneDayCounts(days), updatedAt: new Date() });
+    });
+  } catch (e) {
+    console.error(
+      '[leaderboard] scan log write failed for',
+      uid,
+      e && e.message ? e.message : e
+    );
+  }
+}
+
+async function readScanDays(db, uid) {
+  const out = {};
+  try {
+    const doc = await db.collection(SCAN_LOG).doc(uid).get();
+    const days = doc.exists ? (doc.data() || {}).days : null;
+    if (days && typeof days === 'object') {
+      for (const [key, value] of Object.entries(days)) {
+        const n = Number(value);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(key) && Number.isFinite(n) && n > 0) {
+          out[key] = Math.trunc(n);
+        }
+      }
+    }
+  } catch (e) {
+    console.error(
+      '[leaderboard] scan log read failed:',
+      e && e.message ? e.message : e
+    );
+  }
+  return out;
+}
+
 // Hands a reserved scan back after a failed analysis. Best-effort: a lost
 // refund only over-counts by one, which is strictly better than the old
 // behaviour of granting extra scans.
@@ -1372,6 +1440,7 @@ Rules: 1 dish entry per visible item. Be specific about the portion. Weights mus
     // dish) so the two sides never disagree. Pro/admin hold no reservation,
     // so this is a no-op for them. The /analyze rate limit still bounds how
     // much Gemini work a stream of unidentified images can trigger.
+    let refunded = false;
     if (reservation) {
       const unidentified =
         normalized.confidence < 0.5 ||
@@ -1389,8 +1458,14 @@ Rules: 1 dish entry per visible item. Be specific about the portion. Weights mus
         scansUsed = used;
         normalized.scans_used = used;
         normalized.scans_remaining = Math.max(0, SCAN_LIMIT_FREE - used);
+        refunded = true;
       }
     }
+
+    // The leaderboard's meal evidence. Recorded for every account (Pro never
+    // reserves, so its scans must be counted here or a paying user could earn
+    // no meal points), and only for a scan that actually identified food.
+    if (!refunded) await recordScan({ uid: id.uid, day: ent.scan_day });
 
     res.json(normalized);
   } catch (e) {
@@ -2475,11 +2550,12 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
   }
 
   // ── Server-side truth ───────────────────────────────────────────────
-  const [meals, habits, profile, storedSteps] = await Promise.all([
+  const [meals, habits, profile, storedSteps, scanDays] = await Promise.all([
     readMealDays(db, uid, week),
     readHabitDay(db, uid),
     readDietProfile(db, uid),
     readStepDays(db, uid),
+    readScanDays(db, uid),
   ]);
   const stepLog = { ...storedSteps };
   const calorieTarget = lb.dietTargetCalories(profile);
@@ -2497,9 +2573,17 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
     const mealsForDay = meals.ok
       ? meals.byDay.get(key) || { count: 0, calories: 0 }
       : { count: 0, calories: 0 };
-    const mealCount = meals.ok
-      ? mealsForDay.count
-      : lb.clampInt(client.meals, 0, 3);
+    // Meal points are paid against the SERVER's scan log, not against the
+    // `meals` collection: a meal document is written by the app, so a modified
+    // client could file three meals a day without scanning anything and take
+    // the whole nutrition bucket. A scan is a real /analyze request, and only a
+    // confident identification is recorded. The client's count still bounds it,
+    // so a scan that was never turned into a meal pays nothing.
+    const scanned = scanDays[key] || 0;
+    const mealCount = Math.min(
+      scanned,
+      meals.ok ? mealsForDay.count : lb.clampInt(client.meals, 0, 3)
+    );
     const completedHabits = habits.ok
       ? habitsCompletedOn(habitData, key)
       : lb.clampInt(client.habits, 0, 3);

@@ -327,6 +327,9 @@ test('syncing writes one server-scored row per league', async () => {
   store.set('meals/m1', { uid: 'uid1', date: today + 'T09:00:00.000', calories: 500 });
   store.set('meals/m2', { uid: 'uid1', date: today + 'T13:00:00.000', calories: 500 });
   store.set('meals/m3', { uid: 'uid1', date: today + 'T20:00:00.000', calories: 500 });
+  // Meal points are paid against the server's scan log, exactly as on the
+  // public board — a league is a smaller audience, never an easier rule.
+  store.set('scanLog/uid1', { days: { [today]: 3 } });
 
   const res = makeRes();
   await routes.post['/friends/sync'](
