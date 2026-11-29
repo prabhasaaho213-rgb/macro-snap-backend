@@ -1,0 +1,299 @@
+rules_version = '2';
+// MacroSnap Firestore security rules
+//
+// Model:
+//   - Only authenticated users can touch data.
+//   - Users can only read/write their OWN documents (keyed by Firebase UID).
+//   - Money / entitlement records (subscriptions, payments) are
+//     SERVER-WRITE-ONLY — only the backend's Admin SDK (which bypasses these
+//     rules) may write them; clients may read only their own.
+//
+// Deploy with:  firebase deploy --only firestore:rules
+// (or paste into Firebase Console → Firestore → Rules)
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isOwner(uid) {
+      return request.auth.uid == uid;
+    }
+
+    // Admin/owner entitlement comes from the `admin` CUSTOM CLAIM, set by the
+    // backend's Admin SDK. It used to compare the token's email against a
+    // hardcoded address, which kept a personal address in the rules file and
+    // made the privilege depend on an email string rather than on a claim only
+    // the server can mint.
+    //
+    // The old trial_ends_at clause is gone on purpose: free trials no longer
+    // exist, so a legacy doc carrying trial_ends_at must not keep granting
+    // access to Pro-only data.
+    function hasPro(uid) {
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      return request.auth.token.admin == true
+        || (exists(userPath) && (
+          get(userPath).data.subscribed == true
+          || (get(userPath).data.pro_until_at is timestamp
+            && get(userPath).data.pro_until_at > request.time)
+        ));
+    }
+
+    // ─── users/{uid} — profile, subscription flag, scan counters ────────
+    // READ-ONLY for clients. The app only ever reads this document; every
+    // field that matters is an entitlement (`subscribed`, `pro_until_at`,
+    // `scanCount`/`scanDay`, `referralCode`) and is written by the backend's
+    // Admin SDK, which bypasses these rules. A client-side write is denied
+    // outright, so nobody can grant themselves Pro or reset their own scan
+    // counter (`subscribed: true` on your own doc is rejected).
+    match /users/{uid} {
+      allow read: if signedIn() && isOwner(uid);
+      allow write: if false;
+    }
+
+    // ─── userIndex/{identifier} — identifier → uid mapping ──────────────
+    // Only the person who owns that identifier may look it up (used by the
+    // backend for restore; the app keys directly by UID).
+    match /userIndex/{identifier} {
+      allow read: if signedIn() && (
+        request.auth.token.phone_number == identifier ||
+        request.auth.token.email == identifier);
+      allow write: if false; // backend Admin SDK only
+    }
+
+    // ─── meals/{mealId} — one doc per meal, `uid` field = owner ─────────
+    // The `uid` field must equal the caller's uid on CREATE **and** UPDATE:
+    // checking only the stored copy would let a user move their meal to
+    // another account (or claim someone else's meal) with an update.
+    //
+    // `validMeal()` bounds the payload as well. Without it a client could write
+    // a 10 MB document, arbitrary fields, or a negative/absurd calorie value
+    // that every restore path then has to survive. Optional fields are only
+    // type-checked when present, so old/backfilled docs can still be updated.
+    function validMeal() {
+      let d = request.resource.data;
+      return d.uid == request.auth.uid
+        && d.name is string
+        && d.name.size() > 0
+        && d.name.size() <= 80
+        && d.calories is int
+        && d.calories >= 0
+        && d.calories <= 10000
+        && d.date is string
+        && d.date.size() <= 40
+        && d.size() <= 20
+        && (!('serving' in d) || (d.serving is string && d.serving.size() <= 200))
+        && (!('category' in d) || (d.category is string && d.category.size() <= 40))
+        && (!('protein' in d) || (d.protein is number && d.protein >= 0 && d.protein <= 1000))
+        && (!('carbs' in d) || (d.carbs is number && d.carbs >= 0 && d.carbs <= 1000))
+        && (!('fats' in d) || (d.fats is number && d.fats >= 0 && d.fats <= 1000))
+        && (!('fiber' in d) || (d.fiber is number && d.fiber >= 0 && d.fiber <= 1000))
+        // The scan breakdown is a list of maps on the record. Bounding its
+        // length keeps one photo from writing an arbitrarily large document.
+        && (!('items' in d) || (d.items is list && d.items.size() <= 40))
+        && (!('servingGrams' in d) || (d.servingGrams is int
+          && d.servingGrams >= 0 && d.servingGrams <= 5000));
+    }
+
+    match /meals/{mealId} {
+      allow create: if signedIn() && validMeal();
+      allow update: if signedIn()
+        && resource.data.uid == request.auth.uid
+        && validMeal();
+      allow read, delete: if signedIn()
+        && resource.data.uid == request.auth.uid;
+    }
+
+    // ─── weightLog/{uid}/days/{day} — weigh-in evidence ────────────────
+    // Builds before 1.5.x mirrored one document per weigh-in here, and the
+    // backend reads it as proof that a day had a real weigh-in. The collection
+    // had NO rule at all, so every write was denied and the proof never
+    // existed. Owner-only, one shape, and the document id must be the day the
+    // document carries — "yesterday" as a string buys nothing.
+    match /weightLog/{uid} {
+      allow read: if signedIn() && isOwner(uid);
+      match /days/{day} {
+        allow read: if signedIn() && isOwner(uid);
+        allow write: if signedIn() && isOwner(uid)
+          && request.resource.data.size() <= 3
+          && request.resource.data.date is string
+          && request.resource.data.date == day
+          && request.resource.data.kg is number
+          && request.resource.data.kg > 0
+          && request.resource.data.kg <= 500;
+      }
+    }
+
+    // ─── habitData/{uid} — one doc per user: habits[], waterLog, waterGoal ─
+    // A free account may hold three habits. A write that does not GROW the
+    // list is always allowed, so an account that was Pro and lapsed with six
+    // habits keeps syncing edits, completions and water instead of having
+    // every habit write silently rejected. Adding a fourth still needs Pro.
+    //
+    // The shape is bounded as well: `habits is list` alone let a client write
+    // 50,000 habits, a water log with a million keys, or a negative goal. The
+    // caps are well above any real account (20 habits, a year of water days,
+    // a 5,000-unit goal) and only reject writes no real usage produces.
+    function habitShapeOk() {
+      let d = request.resource.data;
+      return d.habits is list
+        && d.habits.size() <= 20
+        && d.size() <= 8
+        && (!('waterLog' in d)
+          || (d.waterLog is map && d.waterLog.size() <= 400))
+        && (!('waterGoal' in d)
+          || (d.waterGoal is int && d.waterGoal >= 0 && d.waterGoal <= 5000));
+    }
+
+    match /habitData/{uid} {
+      allow read: if signedIn() && isOwner(uid);
+      allow create: if signedIn() && isOwner(uid)
+        && habitShapeOk()
+        && (request.resource.data.habits.size() <= 3 || hasPro(uid));
+      allow update: if signedIn() && isOwner(uid)
+        && habitShapeOk()
+        && (request.resource.data.habits.size() <= 3
+          || (resource.data.habits is list
+            && request.resource.data.habits.size() <= resource.data.habits.size())
+          || hasPro(uid));
+      allow delete: if signedIn() && isOwner(uid);
+    }
+
+    // ─── dietProfiles/{uid} — diet profile (goal, activity, measurements) ─
+    // Split read/write: `request.resource` is null on a read, so a size cap
+    // has to live on the write half (the analytics rule learned this already).
+    match /dietProfiles/{uid} {
+      allow read: if signedIn() && isOwner(uid);
+      allow write: if signedIn() && isOwner(uid)
+        && request.resource.data.size() <= 20;
+    }
+
+    // ─── recentFoods/{uid} — recently logged/searched foods ────────────
+    match /recentFoods/{uid} {
+      allow read: if signedIn() && isOwner(uid);
+      allow write: if signedIn() && isOwner(uid)
+        && request.resource.data.size() <= 10
+        && (!('foods' in request.resource.data)
+          || (request.resource.data.foods is list
+            && request.resource.data.foods.size() <= 200));
+    }
+
+    // ─── userPreferences/{uid} — theme, display name, etc. ─────────────
+    match /userPreferences/{uid} {
+      allow read: if signedIn() && isOwner(uid);
+      allow write: if signedIn() && isOwner(uid)
+        && request.resource.data.size() <= 10;
+    }
+
+    // ─── deletedAccounts/{fingerprint} — deletion tombstones ───────────
+    // Written ONLY by the backend via the Admin SDK (rules bypass) when an
+    // account deletes itself. The document id is an HMAC of the account's
+    // identifier, keyed with a secret that lives only in the server's
+    // environment — never the email itself, so this collection cannot be turned
+    // into a list of addresses. Each document holds { deleted_at } only.
+    //
+    // It exists so delete -> re-register cannot re-claim the ₹1 intro month. It
+    // is not permanent: the offer check ignores records older than 24 months,
+    // and the backend deletes expired documents at the next account deletion.
+    // Clients must never read or write it.
+    match /deletedAccounts/{fingerprint} {
+      allow read, write: if false;
+    }
+
+    // ─── subscriptions/{subId} — Razorpay subscription lifecycle ────────
+    // Written ONLY by the backend webhook via Admin SDK. Read = owner only.
+    match /subscriptions/{subId} {
+      allow read: if signedIn()
+        && resource.data.uid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // ─── payments/{id} — payment records ────────────────────────────────
+    // Written ONLY by /payment/verify + webhook via Admin SDK.
+    match /payments/{id} {
+      allow read: if signedIn()
+        && resource.data.uid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // ─── mealPhotos/{mealId} — cloud-backed meal photos (Pro) ────────────
+    // Documents are written ONLY by the backend's photo routes via the Admin
+    // SDK (which bypasses these rules) — that is also where the Pro gate
+    // lives. If clients could write the collection, a free account could
+    // push photos for every meal straight into Firestore and the paywall
+    // would be cosmetic. The app never needs direct access at all: uploads,
+    // downloads and deletes all go through the authenticated backend.
+    match /mealPhotos/{mealId} {
+      allow read, write: if false;
+    }
+
+    // ─── analytics/{uid} — nav A/B experiment counters ─────────
+    // One doc per user, written by the client (FieldValues are just numbers —
+    // there is nothing here worth escalating into a server call). Owner-only,
+    // so one account can never read or reset another's counters, and no
+    // document ever carries more than a handful of keys.
+    //
+    // Read and write are split because `request.resource` is NULL on a read:
+    // the old combined rule evaluated `request.resource.data.size()` there,
+    // which errors, so the owner could not read back their own counters.
+    // The size cap belongs on the write, where a payload actually exists.
+    match /analytics/{uid} {
+      allow read: if signedIn() && isOwner(uid);
+      // The top-level key count is bounded, but `size()` only counts those
+      // keys — a single nested map could still carry thousands of entries. The
+      // nav counters live at navAb.selects, so that one map is bounded too.
+      allow write: if signedIn() && isOwner(uid)
+        && request.resource.data.size() <= 10
+        && (!('navAb' in request.resource.data)
+          || (request.resource.data.navAb is map
+            && request.resource.data.navAb.size() <= 5
+            && (!('selects' in request.resource.data.navAb)
+              || (request.resource.data.navAb.selects is map
+                && request.resource.data.navAb.selects.size() <= 10))));
+    }
+
+    // ─── referrals/{code} — referral-code index ─────────────────────────
+    // Reward grants run server-side (Admin SDK, which bypasses these rules).
+    // A client may create and read only ITS OWN code, and the document id must
+    // BE that account's code: `uid == request.auth.uid` alone let any
+    // signed-in account mint unlimited codes under any string it liked, which
+    // a redemption path that trusts the index could be talked into crediting.
+    // The code is compared against `users/{uid}.referralCode`, which only the
+    // backend can write, so a client cannot pick a fresh code for itself.
+    // Code redemption is a backend operation, so nothing legitimate needs
+    // cross-user reads.
+    match /referrals/{code} {
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.size() <= 10
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid))
+             .data.referralCode == code;
+      allow read: if signedIn()
+        && resource.data.uid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // ─── leaderboard/{week}/scopes/{scopeKey}/entries/{uid} ──────────────
+    // Weekly fitness points, one document per user per scope (india,
+    // state_<key>, district_<stateKey>_<districtKey>).
+    //
+    // READ-ONLY for clients. Every row is written by the backend's
+    // POST /leaderboard/sync through the Admin SDK (which bypasses these
+    // rules) after it re-scores the week from meals, habits, water, weigh-ins
+    // and the server's own step log. Clients used to be allowed to write their
+    // own row, bounded to 1000 points, but a modified app could still claim
+    // any value up to that cap — so the write half is gone entirely.
+    //
+    // The scope is part of the PATH, not a filter, so a board is read with a
+    // single orderBy on `points` and needs no composite index: a composite
+    // (week, scope, points) index would have to be deployed before the very
+    // first query worked.
+    //
+    // Public inside the app: that is what a leaderboard is. Only a signed-in
+    // account can read it, so the board is not an open directory.
+    match /leaderboard/{week}/scopes/{scopeKey}/entries/{uid} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+  }
+}

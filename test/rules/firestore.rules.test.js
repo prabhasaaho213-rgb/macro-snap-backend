@@ -33,7 +33,7 @@ const RULES_PATH = [
 ].find((p) => fs.existsSync(p));
 if (!RULES_PATH) {
   throw new Error(
-    'firestore.rules not found — looked in the monorepo, the work/ root and '
+    'firestore.rules not found — looked in the monorepo, the work/ root and ' +
       'the backend repo'
   );
 }

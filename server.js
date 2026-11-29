@@ -2203,20 +2203,64 @@ function dayKeyOf(value) {
 
 // Meals for this account, grouped by IST day. `ok:false` means the read failed
 // (the caller then falls back to the client's counts rather than scoring zero).
-async function readMealDays(db, uid) {
+//
+// Only the days of the week being scored are read. This used to fetch EVERY
+// meal the account had ever logged on every sync — a cost that grew with the
+// history it could never score — so a long-time user paid for their whole log
+// each time the app opened.
+//
+// Both date shapes are queried: the app writes `date` as an ISO string and the
+// Postgres mirror writes a Firestore Timestamp, and an inequality only matches
+// values of its own type. The (uid, date) composite index in
+// firestore.indexes.json serves both.
+async function readMealDays(db, uid, week) {
   const byDay = new Map();
+  const from = week.dates[0];
+  const toExclusive = lb.addDays(week.dates[6], 1);
+  let ok = false;
+  const add = (doc) => {
+    const data = doc.data() || {};
+    if (data.uid !== uid) return;
+    const key = lb.mealDayKey(data);
+    if (!key) return;
+    const entry = byDay.get(key) || { count: 0, calories: 0 };
+    entry.count += 1;
+    entry.calories += Math.max(0, Number(data.calories) || 0);
+    byDay.set(key, entry);
+  };
+
+  for (const range of [
+    { from, to: toExclusive },
+    {
+      from: new Date(from + 'T00:00:00.000+05:30'),
+      to: new Date(toExclusive + 'T00:00:00.000+05:30'),
+    },
+  ]) {
+    try {
+      const snap = await db
+        .collection('meals')
+        .where('uid', '==', uid)
+        .where('date', '>=', range.from)
+        .where('date', '<', range.to)
+        .get();
+      snap.docs.forEach(add);
+      ok = true;
+    } catch (e) {
+      // A project without the composite index rejects the range query. That
+      // must not silently score zero meals, so the caller falls back to a full
+      // scan (below), which only needs the automatic single-field index.
+      console.error(
+        '[leaderboard/sync] meal range read failed:',
+        e && e.message ? e.message : e
+      );
+    }
+  }
+  if (ok) return { ok: true, byDay };
+
   try {
     const snap = await db.collection('meals').where('uid', '==', uid).get();
-    for (const doc of snap.docs) {
-      const data = doc.data() || {};
-      if (data.uid !== uid) continue;
-      const key = lb.mealDayKey(data);
-      if (!key) continue;
-      const entry = byDay.get(key) || { count: 0, calories: 0 };
-      entry.count += 1;
-      entry.calories += Math.max(0, Number(data.calories) || 0);
-      byDay.set(key, entry);
-    }
+    byDay.clear();
+    snap.docs.forEach(add);
     return { ok: true, byDay };
   } catch (e) {
     console.error(
@@ -2224,6 +2268,22 @@ async function readMealDays(db, uid) {
       e && e.message ? e.message : e
     );
     return { ok: false, byDay };
+  }
+}
+
+// Commit queued set/delete operations in chunks. A Firestore commit accepts at
+// most 500 operations, so anything larger is split instead of failing the whole
+// sync — the board cleanup below adds one delete per board the account left.
+const COMMIT_CHUNK = 400;
+
+async function commitOps(db, ops) {
+  for (let i = 0; i < ops.length; i += COMMIT_CHUNK) {
+    const batch = db.batch();
+    for (const op of ops.slice(i, i + COMMIT_CHUNK)) {
+      if (op.del) batch.delete(op.ref);
+      else batch.set(op.ref, op.data);
+    }
+    await batch.commit();
   }
 }
 
@@ -2347,12 +2407,23 @@ app.post('/steps/sync', requireAuth, rateLimit('/steps/sync'), async (req, res) 
     const incoming = normalizeDayMap((req.body || {}).days);
     const stored = await readStepDays(db, uid);
     const merged = { ...stored };
+    const today = lb.todayKey();
     let changed = false;
     for (const [day, steps] of Object.entries(incoming)) {
+      // A future day cannot have been walked yet: a phone whose clock is ahead
+      // would otherwise pre-load the rest of the week.
+      if (day > today) continue;
+      // Every day has a plausible maximum. Today's grows with the elapsed
+      // hours (`stepCeiling`); a past day is capped at a full day's walking.
+      // This is the only path that writes step history without a board, so it
+      // needs the same ceiling the scoring pass applies.
+      const ceiling =
+        day === today ? lb.stepCeiling() : lb.MAX_PAST_DAY_STEPS;
+      const claim = Math.min(steps, ceiling);
       // A day only grows. A device that has been offline for a week must not
       // overwrite a fuller history another device already uploaded.
-      if (steps > (merged[day] || 0)) {
-        merged[day] = steps;
+      if (claim > (merged[day] || 0)) {
+        merged[day] = claim;
         changed = true;
       }
     }
@@ -2428,7 +2499,7 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
 
   // ── Server-side truth ───────────────────────────────────────────────
   const [meals, habits, profile, weighIns, storedSteps] = await Promise.all([
-    readMealDays(db, uid),
+    readMealDays(db, uid, week),
     readHabitDay(db, uid),
     readDietProfile(db, uid),
     readWeighInDays(db, uid),
@@ -2467,7 +2538,11 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
           : body.stepGoal
     );
     void stepGoal; // Scoring no longer depends on a chosen target.
-    const ceiling = key === today ? lb.stepCeiling() : 200000;
+    // Today's claims may only reach what a phone could plausibly have counted
+    // by now; a PAST day is still bounded, because no real day walks 200,000
+    // steps and the client is the only source for it.
+    const ceiling =
+      key === today ? lb.stepCeiling() : lb.MAX_PAST_DAY_STEPS;
     const claimed = lb.clampInt(
       client.steps !== undefined ? client.steps : client.stepCount,
       0,
@@ -2617,30 +2692,34 @@ app.post(
       await writeStepDays(db, uid, stepLog);
 
       // ── Write the three boards ─────────────────────────────────────────
-      const batch = db.batch();
+      // Queued as plain operations, committed in chunks (see commitOps): a
+      // commit is capped at 500 operations, and the cleanup below used to queue
+      // a delete for EVERY scope in the week. That collection grows with each
+      // district that scores (India has 700+), so one week could exceed the cap
+      // and fail the whole sync for everyone — stalling the feature.
+      const ops = [];
       // Marker documents: a scope (or week) that only holds subcollections is
-      // invisible to `.get()`, and both the stale-scope cleanup below and the
+      // invisible to `.get()`, and both the stale-board cleanup below and the
       // cleanup cron enumerate these collections.
       const weekRef = db.collection('leaderboard').doc(week.week);
-      batch.set(weekRef, {
-        week: week.week,
-        startDate: week.dates[0],
-        updatedAt: new Date(),
+      ops.push({
+        ref: weekRef,
+        data: { week: week.week, startDate: week.dates[0], updatedAt: new Date() },
       });
       for (const scope of scopes) {
-        batch.set(
-          weekRef.collection('scopes').doc(scope),
-          { scope, week: week.week, updatedAt: new Date() },
-        );
-        batch.set(
-          db
+        ops.push({
+          ref: weekRef.collection('scopes').doc(scope),
+          data: { scope, week: week.week, updatedAt: new Date() },
+        });
+        ops.push({
+          ref: db
             .collection('leaderboard')
             .doc(week.week)
             .collection('scopes')
             .doc(scope)
             .collection('entries')
             .doc(uid),
-          {
+          data: {
             uid,
             name,
             avatar,
@@ -2650,30 +2729,31 @@ app.post(
             stateKey: finalState,
             districtKey: finalDistrict,
             updatedAt: new Date(),
-          }
-        );
+          },
+        });
       }
-      // Leaving a district must not leave a row behind on the old board.
-      try {
-        const scopesSnap = await db
-          .collection('leaderboard')
-          .doc(week.week)
-          .collection('scopes')
-          .get();
-        for (const doc of scopesSnap.docs) {
-          if (scopes.includes(doc.id)) continue;
-          batch.delete(
-            db
+      // Leaving a district must not leave a row behind on the old board. Only
+      // the boards this account was actually on can hold such a row, and the
+      // meta document remembers that area — so the cleanup is the account's own
+      // three boards, never every scope in the week.
+      const previousState = meta ? lb.stateKey(meta.stateKey) : null;
+      const previousDistrict = meta ? lb.slug(meta.districtKey || '') : '';
+      if (previousState && previousDistrict) {
+        for (const scope of lb.boardsFor(previousState, previousDistrict)) {
+          if (scopes.includes(scope)) continue;
+          ops.push({
+            ref: db
               .collection('leaderboard')
               .doc(week.week)
               .collection('scopes')
-              .doc(doc.id)
+              .doc(scope)
               .collection('entries')
-              .doc(uid)
-          );
+              .doc(uid),
+            del: true,
+          });
         }
-      } catch (_) {}
-      await batch.commit();
+      }
+      await commitOps(db, ops);
 
       const metaSet = await firestore.set(LEADERBOARD_META + '/' + uid, {
         week: week.week,

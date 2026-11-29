@@ -158,6 +158,15 @@ function stateKey(value) {
 const STEP_BASE_ALLOWANCE = 6000;
 const STEP_PER_HOUR = 2000;
 
+// The most a FULL past day could plausibly hold: the 6,000-step head start
+// plus a complete day of walking. Past days are still asserted by the client
+// (only the phone counted them), so they need a ceiling too — without one a
+// doctored sync could claim 200,000 steps for yesterday.
+const MAX_PAST_DAY_STEPS = Math.min(
+  STEP_BASE_ALLOWANCE + STEP_PER_HOUR * 24,
+  MAX_DAILY_STEP_INPUT
+);
+
 function stepCeiling(now) {
   const shifted = istDate(now || Date.now());
   const minutes = shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
@@ -458,6 +467,7 @@ module.exports = {
   MAX_NAME_LENGTH,
   STEP_BASE_ALLOWANCE,
   STEP_PER_HOUR,
+  MAX_PAST_DAY_STEPS,
   DAILY_MAX,
   WEEK_MAX,
   STATE_KEYS,

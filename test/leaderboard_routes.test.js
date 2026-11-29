@@ -46,23 +46,38 @@ function docRef(path) {
   };
 }
 
+function compare(value, op, target) {
+  if (op === '==') return value === target;
+  if (typeof value === 'undefined' || value === null) return false;
+  // ISO day strings and Dates both order correctly with < and >=, which is
+  // what the leaderboard's date-range meal query relies on.
+  if (op === '>=') return value >= target;
+  if (op === '<') return value < target;
+  return false;
+}
+
+function queryRef(path, filters) {
+  return {
+    where(field, op, value) {
+      return queryRef(path, [...filters, { field, op, value }]);
+    },
+    async get() {
+      const docs = docsUnder(path).filter((d) =>
+        filters.every((f) => compare((d.data() || {})[f.field], f.op, f.value))
+      );
+      return { docs, empty: docs.length === 0 };
+    },
+  };
+}
+
 function collectionRef(path) {
   return {
     doc: (id) => docRef(path + '/' + id),
     async get() {
       return { docs: docsUnder(path), empty: docsUnder(path).length === 0 };
     },
-    where(field, _op, value) {
-      const query = {
-        async get() {
-          return {
-            docs: docsUnder(path).filter(
-              (d) => (d.data() || {})[field] === value
-            ),
-          };
-        },
-      };
-      return query;
+    where(field, op, value) {
+      return queryRef(path, [{ field, op, value }]);
     },
   };
 }
@@ -79,6 +94,10 @@ const db = {
         ops.push(() => store.delete(ref.path));
       },
       async commit() {
+        // Real Firestore refuses a commit larger than 500 operations.
+        if (ops.length > 500) {
+          throw new Error('maximum 500 writes allowed per request');
+        }
         ops.forEach((op) => op());
       },
     };
@@ -445,6 +464,73 @@ test('GET /leaderboard/me reports a fresh account as not joined', async () => {
   assert.deepEqual(res.body.stepDays, {});
 });
 
+// A week's `scopes` collection grows with every district that scores. The
+// cleanup used to queue one delete per scope, so once that collection passed
+// 500 the whole sync failed; India alone has 700+ districts.
+test('a week with hundreds of boards still syncs', async () => {
+  const today = lb.todayKey();
+  const week = lb.isoWeek().week;
+  store.set(`leaderboard/${week}`, { week });
+  for (let i = 0; i < 600; i++) {
+    store.set(`leaderboard/${week}/scopes/district_state_district${i}`, {
+      scope: `district_state_district${i}`,
+      week,
+    });
+  }
+
+  const res = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({
+      name: 'Asha',
+      stateKey: 'maharashtra',
+      districtKey: 'pune',
+      days: [{ dateKey: today, weighIn: true }],
+    }),
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.ok(
+    store.get(`leaderboard/${week}/scopes/district_maharashtra_pune/entries/uid1`)
+  );
+});
+
+test('moving district removes the row from the board left behind', async () => {
+  const week = lb.isoWeek().week;
+  store.set('leaderboardMeta/uid1', {
+    week,
+    stateKey: 'maharashtra',
+    districtKey: 'pune',
+    moves: 0,
+    name: 'Asha',
+  });
+  store.set(`leaderboard/${week}/scopes/district_maharashtra_pune/entries/uid1`, {
+    uid: 'uid1',
+    points: 10,
+  });
+
+  const res = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({
+      name: 'Asha',
+      stateKey: 'karnataka',
+      districtKey: 'bengaluru',
+      days: [],
+    }),
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(
+    store.get(`leaderboard/${week}/scopes/district_maharashtra_pune/entries/uid1`),
+    undefined,
+    'the old district board must not keep a stale row'
+  );
+  assert.ok(
+    store.get(`leaderboard/${week}/scopes/district_karnataka_bengaluru/entries/uid1`)
+  );
+});
+
 test('the cleanup cron fails closed without the secret', async () => {
   const res = makeRes();
   await routes.get['/cron/leaderboard-gc'](makeReq({}, {}), res);
@@ -480,6 +566,30 @@ test('steps/sync stores a non-member account\'s days and echoes them back', asyn
     '2026-11-23': 8200,
     '2026-11-24': 4100,
   });
+});
+
+test('steps/sync caps a past day and ignores a future one', async () => {
+  const today = lb.todayKey();
+  const yesterday = lb.addDays(today, -1);
+  const tomorrow = lb.addDays(today, 1);
+  const res = makeRes();
+  await routes.post['/steps/sync'](
+    makeReq({
+      days: { [yesterday]: 200000, [tomorrow]: 9000 },
+    }),
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(
+    res.body.stepDays[yesterday],
+    lb.MAX_PAST_DAY_STEPS,
+    'no past day can hold more than a full day of walking'
+  );
+  assert.equal(
+    res.body.stepDays[tomorrow],
+    undefined,
+    'a day that has not happened cannot be pre-loaded'
+  );
 });
 
 test('steps/sync never lowers a stored day', async () => {

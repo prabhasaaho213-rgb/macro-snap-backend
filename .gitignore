@@ -8,3 +8,7 @@ test_*.js
 clear_backup_data.py
 cloud_backup_*.json
 .env*
+.firebase/
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
