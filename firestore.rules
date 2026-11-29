@@ -103,23 +103,21 @@ service cloud.firestore {
         && resource.data.uid == request.auth.uid;
     }
 
-    // ─── weightLog/{uid}/days/{day} — weigh-in evidence ────────────────
-    // Builds before 1.5.x mirrored one document per weigh-in here, and the
-    // backend reads it as proof that a day had a real weigh-in. The collection
-    // had NO rule at all, so every write was denied and the proof never
-    // existed. Owner-only, one shape, and the document id must be the day the
-    // document carries — "yesterday" as a string buys nothing.
+    // ─── weightLog/{uid}/days/{day} — legacy weight history ─────────────
+    // Builds before 1.5.x mirrored one document per weigh-in here. No client
+    // release writes or reads it any more (weight history lives in WeightStore
+    // on the phone), and the backend no longer scores from it: a weigh-in is
+    // asserted by the sync and always was, because the log was OR'd with that
+    // flag. Writing was never allowed (there was no rule, and an earlier
+    // attempt to open it only added a surface a modified app could use to file
+    // "proof" for any day it liked). Owner-readable so old data stays
+    // exportable; server-write-only, which for this collection means never.
     match /weightLog/{uid} {
       allow read: if signedIn() && isOwner(uid);
+      allow write: if false;
       match /days/{day} {
         allow read: if signedIn() && isOwner(uid);
-        allow write: if signedIn() && isOwner(uid)
-          && request.resource.data.size() <= 3
-          && request.resource.data.date is string
-          && request.resource.data.date == day
-          && request.resource.data.kg is number
-          && request.resource.data.kg > 0
-          && request.resource.data.kg <= 500;
+        allow write: if false;
       }
     }
 

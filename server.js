@@ -2309,36 +2309,13 @@ async function readDietProfile(db, uid) {
   }
 }
 
-// Weigh-ins, from the weightLog the app mirrors. Both shapes are accepted: a
-// `days` subcollection and a `days` map on the parent document.
-async function readWeighInDays(db, uid) {
-  const days = new Set();
-  try {
-    const snap = await db
-      .collection('weightLog')
-      .doc(uid)
-      .collection('days')
-      .get();
-    for (const doc of snap.docs) {
-      const key = doc.id.slice(0, 10);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(key)) days.add(key);
-    }
-  } catch (_) {}
-  if (days.size === 0) {
-    try {
-      const doc = await db.collection('weightLog').doc(uid).get();
-      const map = doc.exists ? (doc.data() || {}).days : null;
-      if (map && typeof map === 'object') {
-        for (const key of Object.keys(map)) {
-          const day = key.slice(0, 10);
-          if (/^\d{4}-\d{2}-\d{2}$/.test(day)) days.add(day);
-        }
-      }
-    } catch (_) {}
-  }
-  return days;
-}
-
+// Weigh-ins are asserted by the phone, not read from Firestore.
+//
+// `weightLog` used to be read here and OR'd with the client's own flag, so the
+// read changed nothing a caller could not already claim — and no client build
+// writes that collection any more (weight history lives in WeightStore), which
+// meant the read was two requests for a document that never existed. Only the
+// flag is left, bounded to 5 points a day by the scoring table.
 // Steps are the one activity the server has to REMEMBER on its own: the phone's
 // own step sensor counts them, and no other stored document knows them. Keeping
 // the day totals here is what makes yesterday's movement points survive a
@@ -2498,11 +2475,10 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
   }
 
   // ── Server-side truth ───────────────────────────────────────────────
-  const [meals, habits, profile, weighIns, storedSteps] = await Promise.all([
+  const [meals, habits, profile, storedSteps] = await Promise.all([
     readMealDays(db, uid, week),
     readHabitDay(db, uid),
     readDietProfile(db, uid),
-    readWeighInDays(db, uid),
     readStepDays(db, uid),
   ]);
   const stepLog = { ...storedSteps };
@@ -2561,10 +2537,7 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
     // What this week may be SCORED on. A free account is capped at 5,000 steps
     // a day; the cap is applied to the score, never to the stored history.
     const steps = stepCap == null ? rawSteps : Math.min(rawSteps, stepCap);
-    const weighedIn =
-      weighIns.has(key) ||
-      client.weighIn === true ||
-      client.weighedIn === true;
+    const weighedIn = client.weighIn === true || client.weighedIn === true;
     const calorieGoalMet =
       calorieTarget > 0 && mealsForDay.calories >= calorieTarget;
 
@@ -4867,8 +4840,34 @@ app.post('/account/delete', requireAuth, async (req, res) => {
           e && e.message ? e.message : e
         );
       }
+      // Private-league membership: the league index, the member document
+      // (display name) and this week's rows. The collection-group delete above
+      // clears every `entries` row, but a `members` document is keyed by uid
+      // and carries the name, so it is not covered by that query.
+      try {
+        const indexDoc = await db.collection(FRIEND_INDEX).doc(fUid).get();
+        const leagueIds =
+          indexDoc.exists && Array.isArray(indexDoc.data().ids)
+            ? [
+                ...new Set(
+                  indexDoc.data().ids.filter((v) => typeof v === 'string')
+                ),
+              ].slice(0, 20)
+            : [];
+        for (const leagueId of leagueIds) {
+          const ok = await firestore.del(
+            FRIEND_LEAGUE + '/' + leagueId + '/members/' + fUid
+          );
+          if (!ok) note('friend league membership ' + leagueId + ' not deleted');
+        }
+      } catch (e) {
+        note('friend league memberships', e);
+      }
       // Single documents. The safe helpers return false on failure instead of
       // throwing, so every result is checked.
+      // `leaderboardMeta` holds the display name, area and join state;
+      // `stepLog` is the account's walking history. Both are personal data and
+      // neither is inside an `entries` collection, so both have to go here.
       for (const col of [
         'habitData',
         'dietProfiles',
@@ -4876,6 +4875,9 @@ app.post('/account/delete', requireAuth, async (req, res) => {
         'userPreferences',
         'analytics',
         'recipes',
+        'leaderboardMeta',
+        'stepLog',
+        'friendIndex',
         'userIndex',
         'users',
       ]) {
