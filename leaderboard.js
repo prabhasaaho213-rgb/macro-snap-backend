@@ -50,7 +50,9 @@ const POINTS = {
   // tampered count cannot print an unbounded week total.
   stepsPerAward: 5000,
   stepAward: 10,
-  movementDailyCap: 100,
+  // 60 points = 30,000 steps, the MAX_SCORED_DAY_STEPS ceiling below: scoring
+  // a whole day of storage-plausible steps would let one forged day pay 100.
+  movementDailyCap: 60,
 
   weighIn: 5,
 
@@ -59,10 +61,11 @@ const POINTS = {
   nutritionDailyCap: 40,
 };
 
-// Meals (30) + habits (15) + hydration (10) + movement (100) + weigh-in (5) +
-// the calorie goal (10).
-const DAILY_MAX = 170;
-const WEEK_MAX = DAILY_MAX * 7; // 1190
+// Meals (30) + habits (15) + hydration (10) + movement (60) + weigh-in (5) +
+// the calorie goal (10). Movement is 60 because a day scores at most 30,000
+// steps; the table and the app's local copy must agree on 130.
+const DAILY_MAX = 130;
+const WEEK_MAX = DAILY_MAX * 7; // 910
 
 // The states/UT keys the app offers (lib/services/leaderboard_remote.dart).
 // The key is part of the Firestore path, so it must be a known value rather
@@ -175,6 +178,9 @@ const MAX_PAST_DAY_STEPS = Math.min(
 // keeps what was plausibly walked (MAX_PAST_DAY_STEPS), but 30,000 steps is
 // already a very long day, and scoring the storage ceiling would let a
 // doctored week take the full movement bucket seven days running.
+//
+// Keep this and `POINTS.movementDailyCap` consistent: 30,000 / 5,000 awards ×
+// 10 points = 60 points. test/leaderboard.test.js pins the pair.
 const MAX_SCORED_DAY_STEPS = 30000;
 
 // A day is FINAL once the day after it has also ended (IST day keys): a phone
