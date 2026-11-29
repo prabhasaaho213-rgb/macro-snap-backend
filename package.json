@@ -7,19 +7,24 @@
     "build": "npm install",
     "backfill": "node backfill_firestore.js",
     "test": "node --test test/*.test.js",
+    "lint": "eslint .",
     "test:rules": "firebase emulators:exec --only firestore --project demo-macrosnap \"node --test test/rules\""
   },
   "engines": {
     "node": ">=18.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@firebase/rules-unit-testing": "^4.0.1",
-    "firebase-tools": "^13.35.1"
+    "eslint": "^9.39.5",
+    "firebase-tools": "^13.35.1",
+    "globals": "^17.14.0"
   },
   "dependencies": {
     "dotenv": "^17.4.2",
     "express": "^4.21.0",
     "firebase-admin": "^13.3.0",
+    "helmet": "^8.3.0",
     "multer": "^2.4.0",
     "pg": "^8.13.0",
     "razorpay": "^2.9.6",

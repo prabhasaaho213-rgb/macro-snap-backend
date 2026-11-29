@@ -18,6 +18,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Lint is not a formatter: it is the check that catches an undefined
+      # global, an unused import or a shadowed variable before a route does.
+      - name: Lint
+        run: npm run lint
+
       - name: Route tests
         run: npm test
 

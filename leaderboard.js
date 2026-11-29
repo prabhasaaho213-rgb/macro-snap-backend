@@ -267,6 +267,10 @@ const RESERVED_NAME_KEYS = new Set([
   'macrosnaphelp',
 ]);
 
+// The control-character and bidi-override ranges are the whole point here (a
+// name must not be able to hide or reorder its own characters), so the rule
+// that warns about them does not apply.
+// eslint-disable-next-line no-control-regex
 const INVISIBLE_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g;
 
 // Letters/digits only, lowercased. This is how two names are compared for a

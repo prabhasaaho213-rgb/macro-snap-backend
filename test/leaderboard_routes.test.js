@@ -79,6 +79,27 @@ function collectionRef(path) {
     where(field, op, value) {
       return queryRef(path, [{ field, op, value }]);
     },
+    // The cleanup cron orders by document id (oldest week first) and takes a
+    // bounded batch, so the fake sorts by id the way Firestore does.
+    orderBy() {
+      const sorted = () =>
+        docsUnder(path)
+          .slice()
+          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      return {
+        async get() {
+          return { docs: sorted(), empty: sorted().length === 0 };
+        },
+        limit(n) {
+          return {
+            async get() {
+              const docs = sorted().slice(0, n);
+              return { docs, empty: docs.length === 0 };
+            },
+          };
+        },
+      };
+    },
   };
 }
 
@@ -564,6 +585,27 @@ test('the cleanup cron fails closed without the secret', async () => {
   await routes.get['/cron/leaderboard-gc'](makeReq({}, {}), res);
   assert.equal(res.statusCode, 403);
   assert.equal(res.body.error, 'forbidden');
+});
+
+test('the cleanup cron rejects a wrong secret, same length included', async () => {
+  // The comparison is constant-time, so a wrong secret of the right LENGTH is
+  // the case that would otherwise be told apart by response timing.
+  for (const bad of ['test-cron-secreu', 'short', 'test-cron-secret-and-more']) {
+    for (const headers of [
+      { 'x-cron-secret': bad },
+      { authorization: 'Bearer ' + bad },
+    ]) {
+      const res = makeRes();
+      await routes.get['/cron/leaderboard-gc'](makeReq({}, headers), res);
+      assert.equal(res.statusCode, 403, 'rejected: ' + JSON.stringify(headers));
+    }
+  }
+  const ok = makeRes();
+  await routes.get['/cron/leaderboard-gc'](
+    makeReq({}, { authorization: 'Bearer test-cron-secret' }),
+    ok
+  );
+  assert.equal(ok.statusCode, 200, 'the bearer form still works');
 });
 
 // ── account-scoped steps (non-members included) ──────────────────────────

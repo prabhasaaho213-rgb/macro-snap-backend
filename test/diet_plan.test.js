@@ -90,7 +90,7 @@ global.fetch = async (url, opts) => {
   };
 };
 
-const app = require('../server.js');
+require('../server.js'); // registers the routes
 const handler = routes.post['/generate-diet-plan'];
 assert.ok(handler, '/generate-diet-plan handler must be registered');
 

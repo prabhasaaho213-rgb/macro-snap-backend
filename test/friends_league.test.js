@@ -309,7 +309,7 @@ test('joining needs Pro, a real code and a well-formed one', async () => {
 });
 
 test('the board is private to its members', async () => {
-  const league = await createLeague();
+  await createLeague();
   asUser('uid2', 'b@example.com');
   proUser('uid2', 'Ravi');
 

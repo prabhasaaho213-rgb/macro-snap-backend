@@ -1,5 +1,6 @@
 require('dotenv').config();
 const express = require('express');
+const helmet = require('helmet');
 const multer = require('multer');
 const sharp = require('sharp');
 const { Pool } = require('pg');
@@ -13,21 +14,23 @@ const crypto = require('crypto');
 const app = express();
 
 // ─── Security headers ─────────────────────────────────────────────────
-// A conservative baseline on every response. None of these governs CORS (the
-// origin allowlist below does that) and none can break a JSON client: the
-// native app ignores headers entirely, and a browser only refuses to sniff a
-// content type, to frame the API, or to follow a Referer off-site. HSTS is
-// safe because the deployment is HTTPS-only; browsers ignore it on http.
-app.use((req, res, next) => {
-  // Never advertise the framework or its version to a scanner.
-  if (typeof res.removeHeader === 'function') res.removeHeader('X-Powered-By');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  next();
-});
+// helmet owns the baseline now: it sets the same headers this file used to
+// hand-roll (nosniff, DENY framing, no-referrer, HSTS, a permissions policy)
+// plus the cross-origin isolation headers that list was missing, and it removes
+// X-Powered-By. Nothing here governs CORS — the origin allowlist below does —
+// and none of it can break a JSON client.
+app.use(
+  helmet({
+    // The API returns JSON (and image bytes) and never a document, so a CSP
+    // would be a promise about responses that never exist. Framing stays DENY
+    // rather than helmet's looser SAMEORIGIN default.
+    contentSecurityPolicy: false,
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    frameguard: { action: 'deny' },
+    hsts: { maxAge: 31536000, includeSubDomains: true },
+    referrerPolicy: { policy: 'no-referrer' },
+  })
+);
 
 // Uploads are buffered in MEMORY, so an unbounded body is an unbounded RAM
 // allocation per request — one oversized file could take the process down.
@@ -2024,12 +2027,12 @@ app.post('/meals/sync', requireAuth, async (req, res) => {
         // back. Either the whole sync lands or nothing changes.
         await client.query('BEGIN');
         await client.query('DELETE FROM meals WHERE phone = $1', [phone]);
-        for (const meal of mealList) {
-          if (!meal || typeof meal !== 'object') continue;
+        for (const row of mealList) {
+          if (!row || typeof row !== 'object') continue;
           await client.query(
             `INSERT INTO meals (id, phone, date, name, category, calories, protein, carbs, fats, fiber, serving)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (id) DO NOTHING`,
-            [meal.id, phone, meal.date, meal.name, meal.category, meal.calories, meal.protein, meal.carbs, meal.fats, meal.fiber, meal.serving]
+            [row.id, phone, row.date, row.name, row.category, row.calories, row.protein, row.carbs, row.fats, row.fiber, row.serving]
           );
         }
         await client.query('COMMIT');
@@ -3080,6 +3083,9 @@ function normalizeFriendCode(value) {
 // the app.
 function cleanLeagueName(value) {
   const clean = String(value == null ? '' : value)
+    // Stripping control and bidi-override characters is the point of this
+    // regex, so the control-character range is deliberate.
+    // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -3941,6 +3947,21 @@ app.post('/friends/leave', requireAuth, rateLimit('/friends/leave'), async (req,
 // removes boards older than four weeks so the collection cannot grow forever.
 // Fail closed: without a matching CRON_SECRET nothing is deleted.
 const LEADERBOARD_RETENTION_DAYS = 28;
+// How many week documents one run may read. Retention only adds about one week
+// per week, so a batch this large always keeps up and a backlog drains over
+// successive runs instead of turning one cron run into an unbounded read.
+const LEADERBOARD_GC_BATCH = 50;
+
+// Constant-time secret comparison. `!==` on strings returns at the first
+// differing byte, so a caller can learn the secret byte by byte from response
+// timing; the Razorpay signature checks already compare this way. Lengths are
+// compared first because timingSafeEqual throws on a length mismatch.
+function secretsMatch(candidate, secret) {
+  const a = Buffer.from(String(candidate == null ? '' : candidate), 'utf8');
+  const b = Buffer.from(String(secret), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 async function leaderboardGc(req, res) {
   const secret = process.env.CRON_SECRET;
@@ -3949,7 +3970,7 @@ async function leaderboardGc(req, res) {
     /^Bearer\s+/i,
     ''
   );
-  if (!secret || (header !== secret && bearer !== secret)) {
+  if (!secret || (!secretsMatch(header, secret) && !secretsMatch(bearer, secret))) {
     return res.status(403).json({ error: 'forbidden' });
   }
   if (!firestore.isEnabled()) {
@@ -3961,7 +3982,15 @@ async function leaderboardGc(req, res) {
       lb.todayKey(),
       -LEADERBOARD_RETENTION_DAYS
     );
-    const snap = await db.collection('leaderboard').get();
+    // Only the oldest weeks are read, and only a batch of them: a whole-
+    // collection read grew with every week ever played. Doc ids sort as
+    // YYYY-Www, so ordering by id visits the weeks that can be past retention
+    // first and the limit bounds the cost of one run.
+    const snap = await db
+      .collection('leaderboard')
+      .orderBy('__name__')
+      .limit(LEADERBOARD_GC_BATCH)
+      .get();
     const deleted = [];
     for (const doc of snap.docs) {
       const weekId = doc.id;
@@ -5031,9 +5060,9 @@ app.post('/account/delete', requireAuth, async (req, res) => {
         'userIndex',
         'users',
       ]) {
-        const id = col === 'userIndex' ? identifier : fUid;
-        const ok = await firestore.del(col + '/' + id);
-        if (!ok) note(col + '/' + id + ' not deleted');
+        const docId = col === 'userIndex' ? identifier : fUid;
+        const ok = await firestore.del(col + '/' + docId);
+        if (!ok) note(col + '/' + docId + ' not deleted');
       }
       // The subscription and payment records themselves, after the mandate is
       // dead — never before, or the cancellation would have nothing to look up.
