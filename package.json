@@ -10,7 +10,7 @@
     "lint": "eslint .",
     "rules:sync": "node sync_firestore_rules.js",
     "pretest:rules": "node sync_firestore_rules.js --if-present",
-    "test:rules": "firebase emulators:exec --only firestore --project demo-macrosnap \"node --test test/rules\""
+    "test:rules": "firebase emulators:exec --only firestore --project demo-macrosnap \"node --test test/rules/firestore.rules.test.js\""
   },
   "engines": {
     "node": ">=18.0.0"
