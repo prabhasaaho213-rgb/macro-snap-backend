@@ -6,6 +6,8 @@ const sharp = require('sharp');
 const { Pool } = require('pg');
 const firestore = require('./firestore');
 const { requireAuth, identityOf } = require('./auth');
+const { registerAdminDashboard } = require('./admin_dashboard');
+const { firstSubscriptionCharge, findCapturedSubscriptionPayment, sendAdminAlert } = require('./admin_alerts');
 const lb = require('./leaderboard');
 
 const Razorpay = require('razorpay');
@@ -1648,6 +1650,8 @@ function trustedIdentifier(id) {
   if (id.email && id.emailVerified === true) return id.email;
   return null;
 }
+
+registerAdminDashboard(app, { requireAuth, identityOf, firestore, proUntilActive, sendFailure });
 
 app.post('/register', requireAuth, async (req, res) => {
   try {
@@ -4396,8 +4400,10 @@ app.post('/payment/verify', requireAuth, async (req, res) => {
         identifier: phone,
         transactionRef: razorpay_payment_id,
         amount: (payment.amount || 4900) / 100,
+        currency: payment.currency || 'INR',
         status: 'approved',
-        createdAt: new Date(),
+        createdAt: Number(payment.created_at) > 0
+          ? new Date(Number(payment.created_at) * 1000) : new Date(),
       }, { merge: true });
     }
 
@@ -4420,6 +4426,17 @@ app.post('/payment/verify', requireAuth, async (req, res) => {
       });
     }
 
+    // Checkout sees the paid authorization, including the ₹1 upfront addon.
+    // The webhook uses the same subscription ID to deduplicate both paths.
+    const checkoutPaymentAge = Date.now() - Number(payment.created_at) * 1000;
+    if (checkoutPaymentAge >= 0 && checkoutPaymentAge < 48 * 60 * 60 * 1000 &&
+        firstSubscriptionCharge('subscription.authenticated', { id: razorpay_subscription_id }, payment)) {
+      try {
+        await sendAdminAlert(firestore, 'new_subscription', razorpay_subscription_id);
+      } catch (error) {
+        console.warn('Admin checkout alert failed:', error.code || error.message);
+      }
+    }
     res.json({ success: true, subscribed: true });
   } catch (e) {
     return sendFailure(req, res, e);
@@ -4442,7 +4459,7 @@ app.post('/payment/webhook', async (req, res) => {
     if (!signature) return res.status(400).json({ error: 'Missing signature' });
     const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
     if (!secret) {
-      console.error('Razorpay webhook received but RAZORPAY_WEBHOOK_SECRET is not set — add it to Railway env and register this URL in the Razorpay dashboard.');
+      console.error('Razorpay webhook received but RAZORPAY_WEBHOOK_SECRET is not set.');
       return res.status(500).json({ error: 'Webhook secret not configured' });
     }
 
@@ -4466,9 +4483,32 @@ app.post('/payment/webhook', async (req, res) => {
     }
 
     const event = req.body;
+    const eventType = event?.event || '';
+    const eventAt = Number(event?.created_at) || 0;
     const sub = event?.payload?.subscription?.entity;
-    const payment = event?.payload?.payment?.entity;
+    let payment = event?.payload?.payment?.entity;
     const subscriptionId = sub?.id || payment?.subscription_id;
+    // Razorpay may authenticate the subscription before its first payment
+    // appears as captured, or omit the payment entirely in this event.
+    if (eventType === 'subscription.authenticated' &&
+        /^sub_[A-Za-z0-9]+$/.test(sub?.id || '') &&
+        !firstSubscriptionCharge(eventType, sub, payment) &&
+        await firestore.get('subscriptions/' + subscriptionId)) {
+      try {
+        payment = await findCapturedSubscriptionPayment(razorpay, sub, payment, eventAt);
+      } catch (_) {
+        console.warn('First subscription payment lookup will retry');
+      }
+      if (!firstSubscriptionCharge(eventType, sub, payment)) {
+        // Leave webhookLog untouched so the provider can retry after capture.
+        return res.status(503).json({ error: 'payment_capture_pending' });
+      }
+    }
+    const alertNewSubscription = firstSubscriptionCharge(eventType, sub, payment);
+    const finish = async (body) => {
+      if (alertNewSubscription) await sendAdminAlert(firestore, 'new_subscription', subscriptionId);
+      return res.json(body);
+    };
     // Razorpay retries a webhook until it gets a 2xx, and it does not promise
     // delivery order. Two consequences the old handler ignored:
     //   * a retried `subscription.charged` re-activated an account whose
@@ -4478,18 +4518,19 @@ app.post('/payment/webhook', async (req, res) => {
     // Both are settled against what this server has already applied: the
     // event id is recorded once, and state changes are only applied when the
     // event is at least as new as the last one applied to that subscription.
-    const eventAt = Number(event?.created_at) || 0;
     // Every processed event is recorded in webhookLog/{id} — a payment that
     // never activates (or an event we can't map to a user) is visible within
     // minutes instead of silently returning { received: true }.
-    const logEventId =
-      event?.id || ('evt_' + (event?.created_at || Date.now()) + '_' + (subscriptionId || 'none'));
+    const eventHeader = req.headers['x-razorpay-event-id'] || event?.id || '';
+    const logEventId = /^[A-Za-z0-9_-]{1,128}$/.test(eventHeader)
+      ? eventHeader
+      : 'evt_' + crypto.createHash('sha256').update(rawBody).digest('hex');
     // Idempotency: an event id we have already logged is a RETRY, not new
     // information. Answering 200 (not an error) is what stops Razorpay
     // retrying it forever.
     const seen = await firestore.get('webhookLog/' + logEventId);
     if (seen && seen.seenAt) {
-      return res.json({ received: true, duplicate: true });
+      return await finish({ received: true, duplicate: true });
     }
 
     if (!subscriptionId) {
@@ -4527,12 +4568,30 @@ app.post('/payment/webhook', async (req, res) => {
         if (subDoc.exists) phone = (subDoc.data() || {}).phone || null;
       } catch (_) {}
     }
-    const eventType = event?.event || '';
+    // Count actual captured charges, including renewals that do not open
+    // Checkout. Both paths use the same payment ID, so retries and replays
+    // cannot add a second revenue entry.
+    if (phone && ['subscription.authenticated', 'subscription.charged', 'payment.captured'].includes(eventType) &&
+        payment?.status === 'captured' && payment.currency === 'INR' &&
+        /^pay_[A-Za-z0-9_]+$/.test(payment.id || '') &&
+        Number.isSafeInteger(payment.amount) && payment.amount > 0) {
+      const fUid = await firestore.resolveUid(phone);
+      await firestore.set('payments/' + payment.id, {
+        uid: fUid || null,
+        identifier: phone,
+        transactionRef: payment.id,
+        amount: payment.amount / 100,
+        currency: payment.currency,
+        status: 'approved',
+        createdAt: new Date((Number(payment.created_at) || eventAt || Date.now() / 1000) * 1000),
+      }, { merge: true });
+    }
     // Activate on first charge + each monthly auto-charge. NOTE: Razorpay
     // subscriptions have a max of 12 charges, then subscription.completed
     // fires — we treat that as the term ending (Pro off, user re-subscribes)
     // rather than giving free Pro forever after month 12.
     const turnOn =
+      alertNewSubscription ||
       eventType.includes('activated') ||
       eventType.includes('captured') ||
       eventType === 'subscription.charged';
@@ -4570,7 +4629,7 @@ app.post('/payment/webhook', async (req, res) => {
             receivedAt: new Date(),
           }, { merge: true });
         } catch (_) {}
-        return res.json({ received: true, stale: true });
+        return await finish({ received: true, stale: true });
       }
     }
 
@@ -4658,7 +4717,7 @@ app.post('/payment/webhook', async (req, res) => {
       }, { merge: true });
     } catch (_) {}
 
-    res.json({ received: true });
+    return await finish({ received: true });
   } catch (e) {
     return sendFailure(req, res, e);
   }

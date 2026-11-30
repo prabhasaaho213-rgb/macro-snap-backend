@@ -8,6 +8,8 @@
     "backfill": "node backfill_firestore.js",
     "test": "node --test test/*.test.js",
     "lint": "eslint .",
+    "rules:sync": "node sync_firestore_rules.js",
+    "pretest:rules": "node sync_firestore_rules.js --if-present",
     "test:rules": "firebase emulators:exec --only firestore --project demo-macrosnap \"node --test test/rules\""
   },
   "engines": {
