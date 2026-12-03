@@ -149,8 +149,10 @@ function slug(value) {
 function stateKey(value) {
   if (typeof value !== 'string') return null;
   const key = value.trim().toLowerCase();
-  return STATE_KEYS.has(key) ? key : null;
+  return STATE_KEYS.has(key) || WORLD_REGIONS.has(key) ? key : null;
 }
+
+const WORLD_REGIONS = new Set(require('./leaderboard_regions.json'));
 
 // The app offers the target in 5,000-step steps between 5k and 50k. Snapping
 // here means a client cannot send goal: 1 to make the 20-point step award free.
@@ -452,15 +454,16 @@ function isValidWeekId(value) {
   return typeof value === 'string' && WEEK_ID_PATTERN.test(value);
 }
 
-const SCOPE_PATTERN = /^(state|district)_[a-z0-9_-]+$/;
+const SCOPE_PATTERN = /^(?:(state|district)_[a-z0-9_-]+|country_[a-z]{2})$/;
 
 function isValidScope(scope) {
   return scope === 'india' || SCOPE_PATTERN.test(String(scope || ''));
 }
 
 function boardsFor(state, district) {
+  const country = /^geo-([a-z]{2})-\d+$/.exec(state)?.[1];
   return [
-    'india',
+    country ? `country_${country}` : 'india',
     `state_${state}`,
     `district_${state}_${district}`,
   ];

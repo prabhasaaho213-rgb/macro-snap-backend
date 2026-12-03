@@ -48,7 +48,9 @@ no scheduled cutover; a future migration is a project of its own.
 ## Layout
 
 ```
-server.js          every route, the middleware and the cron handlers
+server.js          app setup, middleware, and remaining feature routes
+payment_routes.js  Razorpay checkout, verification, webhooks and payment status
+gemini_prompts.js   scan schema and prompts for scanning, meal plans and Guru
 auth.js            Firebase ID-token verification (checkRevoked on) + identityOf
 leaderboard.js     scoring table, week/day keys, name keys, board paths
 firestore.js       Admin initialisation, getDb/del/set helpers, enabled flag
@@ -56,10 +58,10 @@ backfill_firestore.js  one-off backfill tool (npm run backfill)
 test/              node:test route suites + test/rules for the emulator
 ```
 
-`server.js` is 5,400 lines and 48 routes; splitting it into modules
-(`routes/leaderboard.js`, `routes/payments.js`, …) with no behaviour change is
-the next structural task. Until then, keep new helpers next to the routes that
-use them rather than adding more globals to the top.
+
+The payment routes use the shared authentication and storage services. Scan
+responses use Gemini structured output and still pass through server-side
+normalization before reaching the app.
 
 ## Operational notes
 
@@ -72,11 +74,9 @@ use them rather than adding more globals to the top.
   If that store is down the guard falls back to a per-process counter and logs a
   warning: the limit is weaker while the outage lasts, but a Firestore hiccup
   does not take every limited route offline. That trade is deliberate.
-- **App Check is not enforced.** Requests are authenticated by a Firebase ID
-  token and nothing else, so a modified client can still call the API directly.
-  Adding it means registering the provider in the Firebase console, ship­ping a
-  client that sends `X-Firebase-AppCheck`, and only then verifying it here —
-  enforcing first would 401 every installed app.
+- **App Check.** The pre-sign-in Play install endpoint validates the Firebase
+  App Check token for the registered Android app. Account routes use Firebase
+  ID tokens. Firebase service enforcement is managed separately in the console.
 - **Secrets.** `TOMBSTONE_SECRET` is required in production (the server refuses
   to boot without it) and must never change: it keys the HMAC that stops a
   deleted account from claiming the intro offer again.

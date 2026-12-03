@@ -68,6 +68,33 @@ const {
   totalGramsFrom,
 } = app._scanSanitizers;
 
+const { scanRequest, parseScanResponse } = require('../gemini_prompts');
+
+test('scan asks Gemini for structured image results with the app nutrition fields', () => {
+  const request = scanRequest('image-data');
+  const { responseMimeType, responseSchema } = request.generationConfig;
+  assert.equal(responseMimeType, 'application/json');
+  assert.equal(request.contents[0].parts[1].inlineData.data, 'image-data');
+  assert.deepEqual(responseSchema.required, ['description', 'confidence', 'total_grams', 'dishes']);
+  const dish = responseSchema.properties.dishes.items;
+  assert.equal(dish.properties.calories_per_100g.type, 'INTEGER');
+  assert.ok(dish.required.includes('grams'));
+  assert.ok(dish.required.includes('ingredients'));
+});
+
+test('scan reads JSON parts while skipping Gemini thought text', () => {
+  function result(parts) {
+    return { candidates: [{ content: { parts } }] };
+  }
+  assert.deepEqual(parseScanResponse(result([
+    { thought: true, text: 'internal text' },
+    { text: '{"dishes":' },
+    { text: '[]}' },
+  ])), { dishes: [] });
+  assert.throws(() => parseScanResponse(result([{ text: '[]' }])), /Invalid scan response/);
+  assert.throws(() => parseScanResponse(result([{ thought: true, text: 'internal text' }])), /Empty response/);
+});
+
 test('numOr reads a number out of the model\'s usual slips', () => {
   assert.equal(numOr(250), 250);
   assert.equal(numOr('250'), 250);

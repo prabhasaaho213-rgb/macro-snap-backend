@@ -290,6 +290,26 @@ test('sync scores meals, habits and water from Firestore, not the client', async
   }
 });
 
+test('changing country moves the user from India to the new three boards', async () => {
+  const sync = routes.post['/leaderboard/sync'];
+  const india = makeRes();
+  await sync(makeReq({ stateKey: 'maharashtra', districtKey: 'pune' }), india);
+  assert.equal(india.statusCode, 200);
+
+  const usa = makeRes();
+  await sync(makeReq({ stateKey: 'geo-us-5332921', districtKey: 'geo-5368381' }), usa);
+  assert.equal(usa.statusCode, 200);
+  assert.deepEqual(usa.body.scopes, [
+    'country_us', 'state_geo-us-5332921', 'district_geo-us-5332921_geo-5368381',
+  ]);
+  for (const scope of india.body.scopes) {
+    assert.equal(store.get(`leaderboard/${usa.body.week}/scopes/${scope}/entries/uid1`), undefined);
+  }
+  for (const scope of usa.body.scopes) {
+    assert.ok(store.get(`leaderboard/${usa.body.week}/scopes/${scope}/entries/uid1`));
+  }
+});
+
 test('client-claimed meals do not count when Firestore has none', async () => {
   const today = lb.todayKey();
   const res = makeRes();
