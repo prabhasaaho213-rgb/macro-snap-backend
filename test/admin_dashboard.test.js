@@ -161,6 +161,50 @@ test('dashboard reads the current owner claim when the signed token has a stale 
   assert.equal(next, 1);
 });
 
+test('moderation requires owner access and stores a durable weekly reset', async () => {
+  const routes = new Map();
+  const docs = new Map();
+  const app = {
+    get: (path, ...handlers) => routes.set('GET ' + path, handlers),
+    post: (path, ...handlers) => routes.set('POST ' + path, handlers),
+  };
+  const firestore = {
+    isEnabled: () => true,
+    get: async (path) => docs.get(path) || null,
+    set: async (path, value) => { docs.set(path, value); return true; },
+    getAdmin: () => ({ auth: () => ({
+      getUser: async (uid) => uid === owner.uid
+        ? { ...owner, customClaims: { admin: true } }
+        : { uid, email: 'member@example.com', customClaims: {} },
+      getUserByEmail: async () => ({ uid: 'member', email: 'member@example.com' }),
+    }) }),
+    getDb: () => ({ collection: (name) => ({ doc: (id) => ({
+      collection: () => { throw Error('No leaderboard area to update'); },
+    }) }) }),
+  };
+  registerAdminDashboard(app, {
+    requireAuth() {}, identityOf: (req) => req.identity,
+    firestore, dashboardEmail: owner.email,
+    sendFailure: (_req, res) => res.status(500).json({ error: 'failed' }),
+  });
+  const res = () => ({
+    statusCode: 200, set() {}, status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; },
+  });
+  const [auth, guard, handler] = routes.get('POST /admin/moderation/user');
+  assert.equal(typeof auth, 'function');
+  let response = res();
+  await guard({ identity: { ...owner, email: 'other@example.com' } }, response, () => assert.fail('must deny'));
+  assert.equal(response.statusCode, 403);
+  response = res();
+  const req = { identity: owner, body: { uid: 'member', action: 'reset_week' } };
+  await guard(req, response, () => {});
+  await handler(req, response);
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.reset, true);
+  assert.equal(docs.get('leaderboardModeration/member').resetWeek, response.body.week);
+});
+
 test('install alerts accept late first launches of tracked Play installs', () => {
   const now = Date.parse('2026-12-20T00:00:00Z');
   const install = {
@@ -263,4 +307,49 @@ test('subscription alerts wait for the owner phone and deliver only once', async
   await flushPendingSubscriptionAlerts(firestore, owner.email);
   await sendAdminAlert(firestore, 'new_subscription', 'sub_123', owner.email);
   assert.equal(sends, 1);
+});
+
+test('admin alert acknowledgement is owner-only and idempotent', async () => {
+  const routes = new Map();
+  const saved = { sentAt: new Date() };
+  let writes = 0;
+  const requireAuth = () => {};
+  const firestore = {
+    isEnabled: () => true,
+    getAdmin: () => ({
+      auth: () => ({ getUser: async () => ({ ...owner, customClaims: { admin: true } }) }),
+    }),
+    getDb: () => ({
+      collection: () => ({ doc: (id) => id }),
+      runTransaction: (fn) => fn({
+        get: async () => ({ data: () => saved }),
+        update: (_ref, changes) => { Object.assign(saved, changes); writes++; },
+      }),
+    }),
+  };
+  registerAdminDashboard({
+    get: (path, ...handlers) => routes.set(path, handlers),
+    post: (path, ...handlers) => routes.set(path, handlers),
+  }, { requireAuth, identityOf: (req) => req.identity, dashboardEmail: owner.email, firestore });
+
+  const [auth, guard, acknowledge] = routes.get('/admin/alerts/:id/acknowledge');
+  assert.equal(auth, requireAuth);
+  const response = {
+    code: 200,
+    body: null,
+    set() {},
+    status(code) { this.code = code; return this; },
+    json(body) { this.body = body; },
+  };
+  const request = { identity: { ...owner, email: 'other@example.com' }, params: { id: 'play_install_test' } };
+  await guard(request, response, () => assert.fail('Other admins cannot acknowledge alerts'));
+  assert.equal(response.code, 403);
+  assert.equal(writes, 0);
+
+  request.identity = owner;
+  response.code = 200;
+  await guard(request, response, () => acknowledge(request, response));
+  await guard(request, response, () => acknowledge(request, response));
+  assert.deepEqual(response.body, { acknowledged: true });
+  assert.equal(writes, 1);
 });

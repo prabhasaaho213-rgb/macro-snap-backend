@@ -1,6 +1,7 @@
 'use strict';
 
 const alerts = require('./admin_alerts');
+const lb = require('./leaderboard');
 const { playInstallTotals } = require('./play_install_reports');
 const androidAppId = '1:562037381:android:1b2ad3ac42dc3c3a145fec';
 
@@ -211,6 +212,130 @@ function registerAdminDashboard(app, {
       }
       return res.json({ registered: true });
     } catch (error) {
+      return sendFailure(req, res, error);
+    }
+  });
+
+  app.get('/admin/alerts', requireAuth, requireDashboardAccess, async (req, res) => {
+    if (!firestore.isEnabled()) return res.status(503).json({ error: 'alerts_unavailable' });
+    try {
+      const { docs } = await firestore.getDb().collection('adminNotificationEvents')
+        .orderBy('sentAt', 'desc').limit(25).get();
+      return res.json({ alerts: docs.flatMap((doc) => {
+        const alert = doc.data();
+        const type = doc.id.startsWith('new_subscription_') ? 'new_subscription'
+          : doc.id.startsWith('play_install_') ? 'play_install' : null;
+        const sentAt = alert.sentAt?.toDate?.();
+        return type && sentAt ? [{
+          id: doc.id, type, sentAt: sentAt.toISOString(), acknowledged: Boolean(alert.acknowledgedAt),
+        }] : [];
+      }) });
+    } catch (error) {
+      return sendFailure(req, res, error);
+    }
+  });
+
+  app.post('/admin/alerts/:id/acknowledge', requireAuth, requireDashboardAccess, async (req, res) => {
+    const { id } = req.params;
+    if (!/^(new_subscription|play_install)_[A-Za-z0-9_-]{1,128}$/.test(id)) {
+      return res.status(400).json({ error: 'invalid_alert' });
+    }
+    if (!firestore.isEnabled()) return res.status(503).json({ error: 'alerts_unavailable' });
+    const db = firestore.getDb();
+    const ref = db.collection('adminNotificationEvents').doc(id);
+    try {
+      const found = await db.runTransaction(async (tx) => {
+        const data = (await tx.get(ref)).data();
+        if (!data?.sentAt) return false;
+        if (!data.acknowledgedAt) tx.update(ref, { acknowledgedAt: new Date() });
+        return true;
+      });
+      return found ? res.json({ acknowledged: true }) : res.status(404).json({ error: 'alert_not_found' });
+    } catch (error) {
+      return sendFailure(req, res, error);
+    }
+  });
+
+  app.get('/admin/moderation/user', requireAuth, requireDashboardAccess, async (req, res) => {
+    const email = String(req.query?.email || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+      return res.status(400).json({ error: 'invalid_email' });
+    }
+    try {
+      const account = await firestore.getAdmin().auth().getUserByEmail(email);
+      const [profile, meta, moderation] = await Promise.all([
+        firestore.get('users/' + account.uid),
+        firestore.get('leaderboardMeta/' + account.uid),
+        firestore.get('leaderboardModeration/' + account.uid),
+      ]);
+      return res.json({ user: {
+        uid: account.uid, email: account.email, name: meta?.name ||
+          profile?.name || account.displayName || 'MacroSnap user',
+        week: lb.isoWeek().week,
+        reset: moderation?.resetWeek === lb.isoWeek().week,
+        suspended: moderation?.suspended === true,
+      } });
+    } catch (error) {
+      if (error.code === 'auth/user-not-found') {
+        return res.status(404).json({ error: 'user_not_found' });
+      }
+      return sendFailure(req, res, error);
+    }
+  });
+
+  app.post('/admin/moderation/user', requireAuth, requireDashboardAccess, async (req, res) => {
+    const uid = req.body?.uid;
+    const action = req.body?.action;
+    if (typeof uid !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(uid) ||
+        !['reset_week', 'suspend', 'restore'].includes(action)) {
+      return res.status(400).json({ error: 'invalid_moderation_action' });
+    }
+    if (uid === identityOf(req).uid) return res.status(403).json({ error: 'cannot_moderate_self' });
+    try {
+      const account = await firestore.getAdmin().auth().getUser(uid);
+      if (account.customClaims?.admin === true) {
+        return res.status(403).json({ error: 'cannot_moderate_admin' });
+      }
+      const week = lb.isoWeek().week;
+      const path = 'leaderboardModeration/' + uid;
+      const existing = (await firestore.get(path)) || {};
+      const moderation = {
+        ...existing, suspended: action === 'restore' ? false :
+          action === 'suspend' ? true : existing.suspended === true,
+        resetWeek: action === 'reset_week' ? week : existing.resetWeek || null,
+        updatedAt: new Date(), updatedBy: identityOf(req).uid,
+      };
+      if (!(await firestore.set(path, moderation))) {
+        return res.status(503).json({ error: 'moderation_unavailable' });
+      }
+      const db = firestore.getDb();
+      const meta = await firestore.get('leaderboardMeta/' + uid);
+      const state = lb.stateKey(meta?.stateKey);
+      const district = lb.slug(meta?.districtKey || '');
+      if (state && district) {
+        for (const scope of lb.boardsFor(state, district)) {
+          const ref = db.collection('leaderboard').doc(week)
+            .collection('scopes').doc(scope).collection('entries').doc(uid);
+          if (moderation.suspended) await ref.delete();
+          else if (action === 'reset_week' && (await ref.get()).exists) {
+            await ref.set({ points: 0 }, { merge: true });
+          }
+        }
+      }
+      const index = await firestore.get('friendIndex/' + uid);
+      for (const leagueId of Array.isArray(index?.ids) ? index.ids.slice(0, 20) : []) {
+        if (typeof leagueId !== 'string') continue;
+        const ref = db.collection('friendLeagues').doc(leagueId).collection('weeks')
+          .doc(week).collection('entries').doc(uid);
+        if (moderation.suspended) await ref.delete();
+        else if (action === 'reset_week' && (await ref.get()).exists) {
+          await ref.set({ points: 0 }, { merge: true });
+        }
+      }
+      return res.json({ ok: true, week, reset: moderation.resetWeek === week,
+        suspended: moderation.suspended });
+    } catch (error) {
+      if (error.code === 'auth/user-not-found') return res.status(404).json({ error: 'user_not_found' });
       return sendFailure(req, res, error);
     }
   });

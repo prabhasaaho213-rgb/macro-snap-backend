@@ -105,6 +105,9 @@ const vegPlan = {
 const meatPlan = JSON.parse(JSON.stringify(vegPlan));
 meatPlan.meals[1].description = '1 cup chicken breast curry (150g chicken) with rice';
 meatPlan.tips = ['Swap paneer for chicken to hit protein faster'];
+const veganPlan = JSON.parse(JSON.stringify(vegPlan));
+veganPlan.meals[0].description = 'Tofu scramble with roti and oat milk';
+veganPlan.tips = ['Add lentils at lunch for protein'];
 
 // Stands in for requireAuth: auth.js reads the caller's identity from
 // `req.user`, so the harness sets verified claims directly. `user` defaults to
@@ -133,6 +136,24 @@ test('vegetarian request puts a strict vegetarian constraint in the prompt', asy
   assert.equal(gemini.prompts.length, 1);
   assert.match(gemini.prompts[0], /STRICTLY VEGETARIAN/);
   assert.doesNotMatch(gemini.prompts[0], /NON-VEGETARIAN/);
+});
+
+test('vegan request asks for plant foods and accepts oat milk', async () => {
+  gemini.replies.push(veganPlan);
+  const res = makeRes();
+  await handler(makeReq({ weight: 70, height: 170, age: 25, gender: 'male', goal: 'maintain', activity: 'moderate', diet: 'vegan' }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(gemini.prompts.length, 1);
+  assert.match(gemini.prompts[0], /STRICTLY VEGAN/);
+});
+
+test('vegan request retries a dairy-containing plan', async () => {
+  gemini.replies.push(vegPlan, veganPlan);
+  const res = makeRes();
+  await handler(makeReq({ weight: 70, height: 170, age: 25, gender: 'male', goal: 'maintain', activity: 'moderate', diet: 'vegan' }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(gemini.prompts.length, 2);
+  assert.match(gemini.prompts[1], /paneer/);
 });
 
 test('a meat-containing plan is rejected and retried once, retry result is served', async () => {

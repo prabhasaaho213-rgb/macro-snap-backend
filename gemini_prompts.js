@@ -190,10 +190,12 @@ function guruContextBlock(raw) {
 }
 
 function dietPlanPrompt({
-  wantsVeg, sex, a, w, h, bmi, safeGoal, activityKey, tdee, calTarget,
+  wantsVeg, wantsVegan = false, sex, a, w, h, bmi, safeGoal, activityKey, tdee, calTarget,
   proteinTarget, carbTarget, fatTarget,
 }) {
-  const dietLine = wantsVeg
+  const dietLine = wantsVegan
+    ? 'Diet: STRICTLY VEGAN. Use only plant foods. No meat, fish, poultry, seafood, eggs, dairy, milk, curd, yogurt, paneer, cheese, butter, ghee, whey or honey in any meal, snack or tip. Use tofu, lentils, beans, vegetables, nuts and grains for protein.'
+    : wantsVeg
     ? 'Diet: STRICTLY VEGETARIAN (lacto-vegetarian). No chicken, mutton, fish, prawns, other seafood, eggs or any animal flesh in ANY meal, snack or tip. Dairy is allowed (paneer, curd, milk, ghee, lassi, chaas). Never suggest swapping in meat or eggs.'
     : 'Diet: NON-VEGETARIAN. Chicken, fish, eggs and other meat are allowed.';
 

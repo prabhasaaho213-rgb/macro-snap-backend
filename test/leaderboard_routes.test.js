@@ -290,6 +290,27 @@ test('sync scores meals, habits and water from Firestore, not the client', async
   }
 });
 
+test('weekly reset survives another score sync and suspension blocks entries', async () => {
+  const week = lb.isoWeek().week;
+  store.set('leaderboardModeration/uid1', { resetWeek: week });
+  const request = makeReq({
+    name: 'Asha', stateKey: 'maharashtra', districtKey: 'pune',
+    days: [{ dateKey: lb.todayKey(), weighIn: true }],
+  });
+  const reset = makeRes();
+  await routes.post['/leaderboard/sync'](request, reset);
+  assert.equal(reset.statusCode, 200);
+  assert.equal(reset.body.points, 0);
+  for (const scope of reset.body.scopes) {
+    assert.equal(store.get(`leaderboard/${week}/scopes/${scope}/entries/uid1`).points, 0);
+  }
+  store.set('leaderboardModeration/uid1', { suspended: true });
+  const blocked = makeRes();
+  await routes.post['/leaderboard/sync'](request, blocked);
+  assert.equal(blocked.statusCode, 403);
+  assert.equal(blocked.body.error, 'leaderboard_suspended');
+});
+
 test('changing country moves the user from India to the new three boards', async () => {
   const sync = routes.post['/leaderboard/sync'];
   const india = makeRes();

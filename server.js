@@ -1380,10 +1380,16 @@ app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'),
 // purpose: a false positive costs one retry, a false negative serves meat to
 // a vegetarian user.
 const NON_VEG_RE = /\b(chicken|mutton|fish|prawn|shrimp|crab|lobster|lamb|beef|pork|bacon|sausage|keema|egg|omlet|omelette|salmon|tuna|meat)\b/i;
+const NON_VEGAN_RE = /\b(chicken|mutton|fish|prawn|shrimp|crab|lobster|lamb|beef|pork|bacon|sausage|keema|egg|omlet|omelette|salmon|tuna|meat|milk|curd|yogurt|yoghurt|paneer|cheese|butter|ghee|whey|casein|honey|dairy)\b/i;
 const planText = (plan) => [
   ...((plan && plan.meals) || []).map((m) => `${m.name || ''} ${m.description || ''}`),
   ...((plan && plan.tips) || []).map(String),
 ].join('\n');
+const dietCheckText = (plan, wantsVegan) => wantsVegan
+  ? planText(plan)
+    .replace(/\b(?:almond|oat|soy|soya|coconut|rice|cashew|pea)\s+milk\b/gi, 'plant drink')
+    .replace(/\b(?:peanut|almond|cashew|sunflower|soy|vegan)\s+butter\b/gi, 'nut spread')
+  : planText(plan);
 
 app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), async (req, res) => {
   try {
@@ -1461,12 +1467,13 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
     // would go straight into the prompt and the app's numbers row.
     const carbTarget = Math.max(0, (calTarget - (proteinTarget * 4) - (fatTarget * 9)) / 4);
 
-    // Diet preference: the app sends DietPreference.name — 'vegetarian' or
-    // 'nonVegetarian'. Absent/unknown values fall back to vegetarian: offering
+    // Diet preference: the app sends DietPreference.name. Absent/unknown
+    // values fall back to vegetarian: offering
     // meat to someone who never opted in is the worse failure mode.
-    const wantsVeg = !String(diet ?? 'vegetarian').toLowerCase().includes('non');
+    const wantsVegan = diet === 'vegan';
+    const wantsVeg = wantsVegan || !String(diet ?? 'vegetarian').toLowerCase().includes('non');
     const prompt = dietPlanPrompt({
-      wantsVeg, sex, a, w, h, bmi, safeGoal, activityKey, tdee, calTarget,
+      wantsVeg, wantsVegan, sex, a, w, h, bmi, safeGoal, activityKey, tdee, calTarget,
       proteinTarget, carbTarget, fatTarget,
     });
 
@@ -1485,17 +1492,20 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
     // An instruction alone is not a guarantee — verify the returned plan and
     // retry once with the offending items called out. If the retry still
     // violates the diet, fail loudly rather than serve meat to a vegetarian.
-    if (wantsVeg && NON_VEG_RE.test(planText(plan))) {
-      const offender = NON_VEG_RE.exec(planText(plan))[0];
+    const forbiddenFood = wantsVegan ? NON_VEGAN_RE : NON_VEG_RE;
+    if (wantsVeg && forbiddenFood.test(dietCheckText(plan, wantsVegan))) {
+      const offender = forbiddenFood.exec(dietCheckText(plan, wantsVegan))[0];
       const retry = await callGemini(
-        `${prompt}\n\nYour previous plan was rejected: it contained non-vegetarian items ` +
+        `${prompt}\n\nYour previous plan was rejected: it contained forbidden items ` +
         `("${offender}"). Regenerate the same one-day plan but strictly ` +
-        'vegetarian — no meat, fish, poultry, eggs or seafood in any meal, snack or tip.'
+        (wantsVegan
+          ? 'vegan — no animal ingredients in any meal, snack or tip.'
+          : 'vegetarian — no meat, fish, poultry, eggs or seafood in any meal, snack or tip.')
       );
-      if (NON_VEG_RE.test(planText(retry))) {
+      if (forbiddenFood.test(dietCheckText(retry, wantsVegan))) {
         // Deliberate, user-facing message — sent as SafeError so it survives
         // the sanitizing catch below (diet_plan.test.js pins this wording).
-        throw new SafeError('The AI could not produce a vegetarian plan. Please try again.');
+        throw new SafeError(`The AI could not produce a ${wantsVegan ? 'vegan' : 'vegetarian'} plan. Please try again.`);
       }
       plan = retry;
     }
@@ -2602,6 +2612,11 @@ app.post(
 
       const week = lb.isoWeek();
       const today = lb.todayKey();
+      const moderationDoc = await db.collection('leaderboardModeration').doc(uid).get();
+      const moderation = moderationDoc.exists ? moderationDoc.data() : null;
+      if (moderation?.suspended === true) {
+        return res.status(403).json({ error: 'leaderboard_suspended' });
+      }
 
       // ── Where this account competes, with the 3-moves-a-week limit ──────
       let meta = null;
@@ -2635,7 +2650,7 @@ app.post(
       // tier's step ceiling is enforced server-side too: a modified client
       // must not be able to buy the whole 100 movement points.
       const pro = await isProAccount(id);
-      const { dayPoints, weekPoints, stepLog } = await scoreWeekFacts(
+      const { dayPoints, weekPoints: scoredWeekPoints, stepLog } = await scoreWeekFacts(
         db,
         uid,
         body,
@@ -2643,6 +2658,7 @@ app.post(
         today,
         pro ? null : FREE_STEP_CAP
       );
+      const weekPoints = moderation?.resetWeek === week.week ? 0 : scoredWeekPoints;
 
       // ── Display name, unique on the board it lands on ──────────────────
       const claimedName =
@@ -2939,6 +2955,7 @@ const FRIEND_NAME_MAX = 30;
 const FRIEND_CODE_LENGTH = 6;
 // No 0/O/1/I: a code is read aloud and typed by hand.
 const FRIEND_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const OPEN_SQUAD_PREFIX = 'open_';
 
 function friendCode() {
   let out = '';
@@ -3121,6 +3138,7 @@ async function listFriendLeagues(uid) {
   for (const id of ids) {
     const league = await firestore.get(FRIEND_LEAGUE + '/' + id);
     if (!league) continue; // deleted: drop the stale pointer
+    if (league.public === true && league.week !== week) continue;
     alive.push(id);
     out.push(await friendLeagueView(id, league, week, uid));
   }
@@ -3566,6 +3584,66 @@ app.get('/friends/leagues', requireAuth, async (req, res) => {
   }
 });
 
+// Match a Pro member into this week's public district squad. The area comes
+// from server-owned leaderboardMeta, never from a client-supplied district.
+app.post('/friends/open-squad', requireAuth, rateLimit('/friends/join'), async (req, res) => {
+  try {
+    const id = identityOf(req);
+    const uid = id.uid;
+    if (!uid) return res.status(400).json({ error: 'identity_required' });
+    if (!firestore.isEnabled()) return res.status(503).json({ error: 'friends_unavailable' });
+    if (!(await isProAccount(id))) return res.status(403).json({ error: 'pro_required' });
+    const week = lb.isoWeek().week;
+    const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
+    const state = lb.stateKey(meta?.stateKey);
+    const district = lb.slug(meta?.districtKey || '');
+    if (meta?.joined !== true || !state || !district) {
+      return res.status(409).json({ error: 'join_district_first' });
+    }
+    const leagueId = OPEN_SQUAD_PREFIX + crypto.createHash('sha256')
+      .update([week, state, district].join(':')).digest('hex').slice(0, 24);
+    const db = firestore.getDb();
+    const leagueRef = db.collection(FRIEND_LEAGUE).doc(leagueId);
+    const memberRef = leagueRef.collection('members').doc(uid);
+    const indexRef = db.collection(FRIEND_INDEX).doc(uid);
+    const entryRef = leagueRef.collection('weeks').doc(week).collection('entries').doc(uid);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const name = lb.publicName(body.displayName);
+    const avatar = lb.publicAvatar(body.avatar);
+    const result = await db.runTransaction(async (tx) => {
+      const [leagueSnap, memberSnap, indexSnap] = await Promise.all([
+        tx.get(leagueRef), tx.get(memberRef), tx.get(indexRef),
+      ]);
+      const current = leagueSnap.data() || null;
+      const ids = Array.isArray(indexSnap.data()?.ids)
+        ? [...new Set(indexSnap.data().ids.filter((v) =>
+          typeof v === 'string' && (!v.startsWith(OPEN_SQUAD_PREFIX) || v === leagueId)))]
+        : [];
+      if (memberSnap.exists) return 'already_member';
+      if (ids.length >= FRIEND_MAX_LEAGUES) return 'too_many_leagues';
+      if ((Number(current?.memberCount) || 0) >= FRIEND_MAX_MEMBERS) return 'league_full';
+      const league = current || {
+        name: district.replace(/-/g, ' ') + ' squad', code: '', ownerUid: '',
+        week, stateKey: state, districtKey: district, public: true,
+        createdAt: new Date(), memberCount: 0,
+      };
+      tx.set(leagueRef, { ...league, memberCount: (Number(league.memberCount) || 0) + 1 });
+      tx.set(memberRef, { uid, name, avatar, via: 'open_squad', joinedAt: new Date() });
+      tx.set(entryRef, { uid, name, avatar, points: 0, week, updatedAt: new Date() });
+      tx.set(indexRef, { ids: [...ids, leagueId], updatedAt: new Date() });
+      return 'joined';
+    });
+    if (result === 'too_many_leagues' || result === 'league_full') {
+      return res.status(409).json({ error: result });
+    }
+    const league = await firestore.get(FRIEND_LEAGUE + '/' + leagueId);
+    return res.json({ ok: true, alreadyMember: result === 'already_member',
+      league: await friendLeagueView(leagueId, league, week, uid) });
+  } catch (e) {
+    return sendFailure(req, res, e);
+  }
+});
+
 // Scores the week once and writes the row into every league this account is
 // still a member of. The phone sends the same raw facts as the public sync; the
 // server decides every point.
@@ -3581,6 +3659,11 @@ app.post('/friends/sync', requireAuth, rateLimit('/friends/sync'), async (req, r
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const week = lb.isoWeek();
     const today = lb.todayKey();
+    const moderationDoc = await db.collection('leaderboardModeration').doc(uid).get();
+    const moderation = moderationDoc.exists ? moderationDoc.data() : null;
+    if (moderation?.suspended === true) {
+      return res.status(403).json({ error: 'leaderboard_suspended' });
+    }
 
     const ids = await friendIndexIds(uid);
     if (!ids.length) {
@@ -3611,6 +3694,7 @@ app.post('/friends/sync', requireAuth, rateLimit('/friends/sync'), async (req, r
     for (const leagueId of ids) {
       const league = await firestore.get(FRIEND_LEAGUE + '/' + leagueId);
       if (!league) continue;
+      if (league.public === true && league.week !== week.week) continue;
       const memberPath = FRIEND_LEAGUE + '/' + leagueId + '/members/' + uid;
       const member = await firestore.get(memberPath);
       if (!member) continue; // removed from the group: never write a row back
@@ -3623,7 +3707,7 @@ app.post('/friends/sync', requireAuth, rateLimit('/friends/sync'), async (req, r
           uid,
           name,
           avatar,
-          points: scored.weekPoints,
+          points: moderation?.resetWeek === week.week ? 0 : scored.weekPoints,
           week: week.week,
           updatedAt: new Date(),
         }
@@ -3635,7 +3719,7 @@ app.post('/friends/sync', requireAuth, rateLimit('/friends/sync'), async (req, r
     res.json({
       ok: true,
       week: week.week,
-      points: scored.weekPoints,
+      points: moderation?.resetWeek === week.week ? 0 : scored.weekPoints,
       dayPoints: scored.dayPoints,
       leagues,
     });
@@ -3775,7 +3859,7 @@ app.post('/friends/leave', requireAuth, rateLimit('/friends/leave'), async (req,
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const leagueId = typeof body.leagueId === 'string' ? body.leagueId : '';
-    if (!/^[a-f0-9]{8,32}$/.test(leagueId)) {
+    if (!/^(?:[a-f0-9]{8,32}|open_[a-f0-9]{24})$/.test(leagueId)) {
       return res.status(400).json({ error: 'invalid_league' });
     }
 
