@@ -1,4 +1,230 @@
-YªçŠx-®éÜj×¢ëiºÚ+Š§j[h‘éÜ¢éíß^}N‹Z–‹­¦ëeŠw¬ÔÕÍ”ÍÑÉ¥Ðœì((¼¼I•…°¥É•ÍÑ½É”ÉÕ±•ÌÑ•ÍÑÌ°ÉÕ¸……¥¹ÍÐÑ¡”•µÕ±…Ñ½È¸(¼¼(¼¼Ñ•ÍÐ½™¥É•ÍÑ½É•}ÉÕ±•Í}Ñ•ÍÐ¹‘…ÉÐ¥¸Ñ¡”…ÁÀ½¹±äÉ•ÁÌÑ¡”ÉÕ±•ÌQaP°Í¼¥Ð(¼¼Ý½Õ±Á…ÍÌÝ¡¥±”„±¥•¹ÐÝÉ¥Ñ”…ÑÕ…±±äÍÕ••‘•¸Q¡•Í”…ÍÍ•ÉÑ¥½¹ÌÉÕ¸Ñ¡”(¼¼ÉÕ±•ÌÑ¡•µÍ•±Ù•Ìè(¼¼(¼¼€€¹Áà™¥É•‰…Í”µÑ½½±Ì•µÕ±…Ñ½ÉÌé•á•Œ€´µ½¹±ä™¥É•ÍÑ½É”p(¼¼€€€€€´µÁÉ½©•Ð‘•µ¼µµ…É½Í¹…À€‰¹½‘”€´µÑ•ÍÐÑ•ÍÐ½ÉÕ±•Ìˆ(¼¼(¼¼€¡¹Á´ÉÕ¸Ñ•ÍÐéÉÕ±•Ì‘½•Ì•á…Ñ±äÑ¡…Ð¸¤()½¹ÍÐÑ•ÍÐ€ôÉ•ÅÕ¥É” ¹½‘”éÑ•ÍÐœ¤ì)½¹ÍÐ™Ì€ôÉ•ÅÕ¥É” ¹½‘”é™Ìœ¤ì)½¹ÍÐÁ…Ñ €ôÉ•ÅÕ¥É” ¹½‘”éÁ…Ñ œ¤ì()½¹ÍÐì(€¥¹¥Ñ¥…±¥é•Q•ÍÑ¹Ù¥É½¹µ•¹Ð°(€…ÍÍ•ÉÑ…¥±Ì°(€…ÍÍ•ÉÑMÕ••‘Ì°)ô€ôÉ•ÅÕ¥É” ™¥É•‰…Í”½ÉÕ±•ÌµÕ¹¥ÐµÑ•ÍÑ¥¹œœ¤ì((¼¼ÁÉ•Ñ•ÍÐéÉÕ±•ÌÍÑ…•ÌÑ¡”…¹½¹¥…°…ÁÀÉÕ±•Ì¡•É”Ý¡•¸‰½Ñ É•Á½Ì…É”ÁÉ•Í•¹Ð¸)½¹ÍÐIU1M}AQ €ôÁ…Ñ ¹©½¥¸¡}}‘¥É¹…µ”°€œ¸¸œ°€œ¸¸œ°€™¥É•ÍÑ½É”¹ÉÕ±•Ìœ¤ì)½¹ÍÐIU1L€ô™Ì¹É•…‘¥±•Må¹Œ¡IU1M}AQ °€ÕÑ˜àœ¤ì()±•Ð•¹Øì()Ñ•ÍÐ¹‰•™½É”¡…Íå¹Œ€ ¤€ôøì(€•¹Ø€ô…Ý…¥Ð¥¹¥Ñ¥…±¥é•Q•ÍÑ¹Ù¥É½¹µ•¹Ð¡ì(€€€ÁÉ½©•Ñ%è€‘•µ¼µµ…É½Í¹…Àœ°(€€€™¥É•ÍÑ½É”èìÉÕ±•ÌèIU1Lô°(€ô¤ì)ô¤ì()Ñ•ÍÐ¹…™Ñ•È¡…Íå¹Œ€ ¤€ôøì(€¥˜€¡•¹Ø¤…Ý…¥Ð•¹Ø¹±•…¹ÕÀ ¤ì)ô¤ì()Ñ•ÍÐ¹‰•™½É•… ¡…Íå¹Œ€ ¤€ôøì(€…Ý…¥Ð•¹Ø¹±•…É¥É•ÍÑ½É” ¤ì)ô¤ì()½¹ÍÐ],€ô€œÈÀÈØµ\ÐÜœì()™Õ¹Ñ¥½¸…ÍUÍ•È¡Õ¥°Ñ½­•¸€ôíô¤ì(€É•ÑÕÉ¸•¹Ø¹…ÕÑ¡•¹Ñ¥…Ñ•‘½¹Ñ•áÐ¡Õ¥°Ñ½­•¸¤¹™¥É•ÍÑ½É” ¤ì)ô()…Íå¹Œ™Õ¹Ñ¥½¸Í••¡™¸¤ì(€…Ý…¥Ð•¹Ø¹Ý¥Ñ¡M•ÕÉ¥ÑåIÕ±•Í¥Í…‰±•¡…Íå¹Œ€¡½¹Ñ•áÐ¤€ôøì(€€€…Ý…¥Ð™¸¡½¹Ñ•áÐ¹™¥É•ÍÑ½É” ¤¤ì(€ô¤ì)ô()½¹ÍÐ‰½…É‘½Œ€ô€¡‘ˆ°Õ¥°Í½Á”€ô€¥¹‘¥„œ¤€ôø(€‘ˆ¹‘½Œ¡±•…‘•É‰½…É¼‘í]-ô½Í½Á•Ì¼‘íÍ½Á•ô½•¹ÑÉ¥•Ì¼‘íÕ¥‘õ€¤ì()½¹ÍÐ•¹ÑÉçmyöÚ$z{-®éÜj×
+'use strict';
+
+// Real Firestore rules tests, run against the emulator.
+//
+// test/firestore_rules_test.dart in the app only greps the rules TEXT, so it
+// would pass while a client write actually succeeded. These assertions run the
+// rules themselves:
+//
+//   npx firebase-tools emulators:exec --only firestore \
+//     --project demo-macrosnap "node --test test/rules"
+//
+// (npm run test:rules does exactly that.)
+
+const test = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds,
+} = require('@firebase/rules-unit-testing');
+
+// pretest:rules stages the canonical app rules here when both repos are present.
+const RULES_PATH = path.join(__dirname, '..', '..', 'firestore.rules');
+const RULES = fs.readFileSync(RULES_PATH, 'utf8');
+
+let env;
+
+test.before(async () => {
+  env = await initializeTestEnvironment({
+    projectId: 'demo-macrosnap',
+    firestore: { rules: RULES },
+  });
+});
+
+test.after(async () => {
+  if (env) await env.cleanup();
+});
+
+test.beforeEach(async () => {
+  await env.clearFirestore();
+});
+
+const WEEK = '2026-W47';
+
+function asUser(uid, token = {}) {
+  return env.authenticatedContext(uid, token).firestore();
+}
+
+async function seed(fn) {
+  await env.withSecurityRulesDisabled(async (context) => {
+    await fn(context.firestore());
+  });
+}
+
+const boardDoc = (db, uid, scope = 'india') =>
+  db.doc(`leaderboard/${WEEK}/scopes/${scope}/entries/${uid}`);
+
+const entry = (uid) => ({
+  uid,
+  name: 'Rahul',
+  week: WEEK,
+  scope: 'india',
+  points: 90,
+  stateKey: 'maharashtra',
+  district: 'pune',
+  districtKey: 'pune',
+});
+
+// â”€â”€â”€ The board is server-write-only â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+test('a signed-in user cannot write their own board row', async () => {
+  const db = asUser('uid-a');
+  await assertFails(boardDoc(db, 'uid-a').set(entry('uid-a')));
+  await assertFails(boardDoc(db, 'uid-a').update({ points: 630 }));
+  await assertFails(boardDoc(db, 'uid-a').delete());
+});
+
+test('a user cannot write someone else\'s board row either', async () => {
+  const db = asUser('uid-a');
+  await assertFails(boardDoc(db, 'uid-b').set(entry('uid-b')));
+});
+
+test('a signed-in user can read the board, a signed-out one cannot', async () => {
+  await seed((db) => boardDoc(db, 'uid-b').set(entry('uid-b')));
+  await assertSucceeds(boardDoc(asUser('uid-a'), 'uid-b').get());
+  await assertFails(
+    boardDoc(env.unauthenticatedContext().firestore(), 'uid-b').get()
+  );
+});
+
+test('the server score documents are invisible to clients', async () => {
+  const db = asUser('uid-a');
+  await seed(async (admin) => {
+    await admin.doc('leaderboardDays/uid-a/days/2026-11-16').set({
+      date: '2026-11-16',
+      points: 90,
+    });
+    await admin.doc('leaderboardPublish/uid-a').set({
+      week: WEEK,
+      scopes: ['india'],
+    });
+  });
+  await assertFails(db.doc('leaderboardDays/uid-a/days/2026-11-16').get());
+  await assertFails(db.doc('leaderboardPublish/uid-a').get());
+  await assertFails(
+    db.doc('leaderboardDays/uid-a/days/2026-11-16').set({ points: 630 })
+  );
+});
+
+// â”€â”€â”€ Entitlements stay server-side â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+test('nobody can grant themselves Pro on users/{uid}', async () => {
+  const db = asUser('uid-a');
+  await seed((admin) =>
+    admin.doc('users/uid-a').set({ subscribed: false, referralCode: 'ABC123' })
+  );
+  await assertSucceeds(db.doc('users/uid-a').get());
+  await assertFails(db.doc('users/uid-a').update({ subscribed: true }));
+  await assertFails(db.doc('users/uid-a').set({ subscribed: true }));
+});
+
+// â”€â”€â”€ Meals keep their owner â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+const meal = (uid) => ({
+  uid,
+  name: 'Dal',
+  calories: 220,
+  date: '2026-11-22',
+});
+
+test('a meal can only be created as yourself', async () => {
+  const db = asUser('uid-a');
+  await assertSucceeds(db.doc('meals/m1').set(meal('uid-a')));
+  await assertFails(db.doc('meals/m2').set(meal('uid-b')));
+});
+
+test('a meal cannot be moved to another account on update', async () => {
+  await seed((admin) => admin.doc('meals/m1').set(meal('uid-a')));
+  await assertFails(asUser('uid-a').doc('meals/m1').update({ uid: 'uid-b' }));
+});
+
+// â”€â”€â”€ Legacy weight history â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// No client release writes weightLog any more (weight history lives in
+// WeightStore), and the backend no longer scores from it: a weigh-in is the
+// sync's own flag. The collection stays owner-readable and is NOT
+// client-writable, so a modified app cannot file weigh-in "proof" for every
+// day of the week.
+test('weightLog is owner-readable and never client-written', async () => {
+  const day = '2026-11-22';
+  await seed((admin) =>
+    admin.doc(`weightLog/uid-a/days/${day}`).set({ date: day, kg: 72.5 })
+  );
+  const own = asUser('uid-a').doc(`weightLog/uid-a/days/${day}`);
+  const other = asUser('uid-b').doc(`weightLog/uid-a/days/${day}`);
+
+  await assertSucceeds(own.get());
+  await assertFails(other.get());
+
+  await assertFails(own.set({ date: day, kg: 72.5 }));
+  await assertFails(own.update({ kg: 72.5 }));
+  await assertFails(own.delete());
+  await assertFails(
+    asUser('uid-a').doc('weightLog/uid-a/days/2026-11-23').set({
+      date: '2026-11-23',
+      kg: 72,
+      points: 630,
+    })
+  );
+});
+
+// â”€â”€â”€ Server-written collections the current backend relies on â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// The 1.5.24 backend keeps join state in leaderboardMeta, scores from stepLog
+// and stores meal photos in mealPhotos. A client that could read or write any
+// of them could rewrite its own score or another account's history.
+
+test('leaderboardMeta and stepLog are invisible and unwritable', async () => {
+  await seed(async (admin) => {
+    await admin.doc('leaderboardMeta/uid-a').set({
+      joined: true,
+      week: WEEK,
+      stateKey: 'maharashtra',
+      districtKey: 'pune',
+    });
+    await admin.doc('stepLog/uid-a').set({ days: { '2026-11-22': 9000 } });
+  });
+
+  const db = asUser('uid-a');
+  await assertFails(db.doc('leaderboardMeta/uid-a').get());
+  await assertFails(db.doc('leaderboardMeta/uid-a').set({ joined: true }));
+  await assertFails(db.doc('leaderboardMeta/uid-a').update({ joined: false }));
+
+  await assertFails(db.doc('stepLog/uid-a').get());
+  await assertFails(
+    db.doc('stepLog/uid-a').set({ days: { '2026-11-22': 200000 } })
+  );
+  await assertFails(asUser('uid-b').doc('stepLog/uid-a').get());
+});
+
+test('meal photos are server-only', async () => {
+  await seed((admin) =>
+    admin.doc('mealPhotos/uid-a:m1').set({ uid: 'uid-a', url: 'x' })
+  );
+  const db = asUser('uid-a');
+  await assertFails(db.doc('mealPhotos/uid-a:m1').get());
+  await assertFails(db.doc('mealPhotos/uid-a:m1').set({ uid: 'uid-a', url: 'y' }));
+  await assertFails(asUser('uid-b').doc('mealPhotos/uid-a:m1').delete());
+});
+
+test('payments and subscriptions are owner-readable, server-written', async () => {
+  await seed(async (admin) => {
+    await admin.doc('payments/p1').set({ uid: 'uid-a', amount: 4900 });
+    await admin.doc('subscriptions/s1').set({ uid: 'uid-a', status: 'active' });
+  });
+
+  await assertSucceeds(asUser('uid-a').doc('payments/p1').get());
+  await assertFails(asUser('uid-b').doc('payments/p1').get());
+  await assertFails(
+    asUser('uid-a').doc('payments/p1').set({ uid: 'uid-a', amount: 0 })
+  );
+
+  await assertSucceeds(asUser('uid-a').doc('subscriptions/s1').get());
+  await assertFails(asUser('uid-b').doc('subscriptions/s1').get());
+  await assertFails(
+    asUser('uid-a').doc('subscriptions/s1').update({ status: 'none' })
+  );
 });
 
 test('userIndex answers only the identifier that owns it', async () => {
