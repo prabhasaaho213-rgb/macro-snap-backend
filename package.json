@@ -6,7 +6,7 @@
     "start": "node server.js",
     "build": "npm install",
     "backfill": "node backfill_firestore.js",
-    "test": "node --test test/*.test.js",
+    "test": "node --test test/admin_dashboard.test.js test/applinks.test.js test/auth.test.js test/diet_plan.test.js test/friends_league.test.js test/leaderboard_routes.test.js test/leaderboard.test.js test/payment.test.js test/play_install_reports.test.js test/profile_publish.test.js test/scan_output.test.js test/tombstone.test.js test/trial_chat.test.js",
     "lint": "eslint .",
     "rules:sync": "node sync_firestore_rules.js",
     "pretest:rules": "node sync_firestore_rules.js --if-present",
