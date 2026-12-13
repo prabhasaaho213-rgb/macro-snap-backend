@@ -47,6 +47,13 @@ const firestoreStub = {
     collectionGroup: () => ({
       where: () => ({ get: async () => ({ empty: true, docs: [] }) }),
     }),
+    recursiveDelete: async (ref) => {
+      if (fsDocs[ref._col]) delete fsDocs[ref._col][ref._id];
+      const prefix = `${ref._col}/${ref._id}/`;
+      for (const path of Object.keys(fsDocs)) {
+        if (path.startsWith(prefix)) delete fsDocs[path];
+      }
+    },
     batch: () => ({ delete: () => {}, commit: async () => {} }),
     // Single-doc transaction, matching how /analyze reserves a scan.
     runTransaction: async (fn) => {
@@ -318,6 +325,26 @@ test('trial: the tombstone keeps no trial marker and no identifier', async () =>
   assert.equal(res.payload.daysLeft, 0);
   const freshGrants = fsSets.filter((s) => s.path.startsWith('users/') && s.data.trial_started_at);
   assert.equal(freshGrants.length, 0, 'nothing is ever re-granted off the tombstone');
+});
+
+test('account deletion removes archived water and meal tombstone subcollections', async () => {
+  fsDocs.habitData = { uid2: { habits: [], waterLog: {} } };
+  fsDocs['habitData/uid2/waterHistory'] = {
+    2024: { days: { '2024-03-01': 6 } },
+  };
+  fsDocs.mealTombstones = { uid2: {} };
+  fsDocs['mealTombstones/uid2/meals'] = {
+    meal1: { uid: 'uid2', deletedAt: Date.now() },
+  };
+
+  const del = makeRes();
+  await accountDelete(makeReq({ phone: '9999999999' }), del);
+
+  assert.equal(del.statusCode, 200);
+  assert.equal(fsDocs.habitData.uid2, undefined);
+  assert.equal(fsDocs['habitData/uid2/waterHistory'], undefined);
+  assert.equal(fsDocs.mealTombstones.uid2, undefined);
+  assert.equal(fsDocs['mealTombstones/uid2/meals'], undefined);
 });
 
 test('trial: tombstone lookup normalizes identifier case', async () => {

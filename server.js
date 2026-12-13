@@ -4277,6 +4277,29 @@ app.post('/account/delete', requireAuth, async (req, res) => {
       } catch (e) {
         note('friend league memberships', e);
       }
+      // Two-way sync adds a tombstone tree for deleted meals and year-sized
+      // water-history documents below habitData/{uid}. Delete those child
+      // records before removing account data, or nested personal data survives.
+      for (const [label, root, child] of [
+        ['meal deletion markers', db.collection('mealTombstones').doc(fUid), 'meals'],
+        ['habit data and water history', db.collection('habitData').doc(fUid), 'waterHistory'],
+      ]) {
+        try {
+          if (typeof db.recursiveDelete === 'function') {
+            await db.recursiveDelete(root);
+          } else {
+            const documents = await root.collection(child).get();
+            for (let i = 0; i < documents.docs.length; i += 400) {
+              const batch = db.batch();
+              documents.docs.slice(i, i + 400).forEach((doc) => batch.delete(doc.ref));
+              await batch.commit();
+            }
+            await root.delete();
+          }
+        } catch (e) {
+          note(label + ' not fully deleted', e);
+        }
+      }
       // Single documents. The safe helpers return false on failure instead of
       // throwing, so every result is checked.
       // `leaderboardMeta` holds the display name, area and join state;
@@ -4284,7 +4307,6 @@ app.post('/account/delete', requireAuth, async (req, res) => {
       // scan counts the score is paid against. All three are personal data and
       // none is inside an `entries` collection, so all three have to go here.
       for (const col of [
-        'habitData',
         'dietProfiles',
         'recentFoods',
         'userPreferences',

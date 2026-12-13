@@ -141,6 +141,69 @@ test('a meal cannot be moved to another account on update', async () => {
   await assertFails(asUser('uid-a').doc('meals/m1').update({ uid: 'uid-b' }));
 });
 
+test('legacy meal clients keep working until a record is versioned', async () => {
+  const db = asUser('uid-a');
+  const legacy = db.doc('meals/legacy');
+  await assertSucceeds(legacy.set(meal('uid-a')));
+  await assertSucceeds(legacy.update({ calories: 230 }));
+  await assertSucceeds(legacy.delete());
+
+  const current = db.doc('meals/current');
+  await assertSucceeds(current.set({
+    ...meal('uid-a'),
+    updatedAt: '2026-12-13T10:00:00.000Z',
+    revision: 1,
+  }));
+  await assertFails(current.set(meal('uid-a')));
+  await assertFails(current.delete());
+  await assertSucceeds(current.update({
+    calories: 240,
+    updatedAt: '2026-12-13T10:01:00.000Z',
+    revision: 2,
+  }));
+
+  const marker = db.doc('mealTombstones/uid-a/meals/current');
+  await assertSucceeds(db.runTransaction(async (transaction) => {
+    transaction.set(marker, { uid: 'uid-a', deletedAt: 1797160000000 });
+    transaction.delete(current);
+  }));
+});
+
+test('legacy habit writes work, but stale writes cannot alter versioned fields', async () => {
+  const ref = asUser('uid-a').doc('habitData/uid-a');
+  await assertSucceeds(ref.set({
+    habits: [{ id: 'h1' }],
+    waterLog: { '2026-12-13': 1 },
+    waterGoal: 8,
+  }));
+  await assertSucceeds(ref.update({ waterGoal: 9 }));
+
+  await assertSucceeds(ref.set({
+    habits: [{ id: 'h1', updatedAt: '2026-12-13T10:00:00.000Z' }],
+    habitsUpdatedAt: 1797165600000,
+    waterLog: { '2026-12-13': 1 },
+    waterUpdatedAt: { '2026-12-13': 1797165600000 },
+    waterGoal: 9,
+    waterGoalUpdatedAt: 1797165600000,
+    deletedHabits: {},
+  }));
+
+  await assertFails(ref.update({
+    habits: [{ id: 'h1', updatedAt: '2026-12-13T10:02:00.000Z' }],
+  }));
+  await assertFails(ref.update({
+    waterLog: { '2026-12-13': 2 },
+  }));
+  await assertSucceeds(ref.update({
+    habits: [{ id: 'h1', updatedAt: '2026-12-13T10:02:00.000Z' }],
+    habitsUpdatedAt: 1797165720000,
+  }));
+  await assertSucceeds(ref.update({
+    waterLog: { '2026-12-13': 2 },
+    waterUpdatedAt: { '2026-12-13': 1797165720000 },
+  }));
+});
+
 // ─── Legacy weight history ───────────────────────────────────────────────
 // No client release writes weightLog any more (weight history lives in
 // WeightStore), and the backend no longer scores from it: a weigh-in is the
@@ -250,5 +313,36 @@ test('userIndex answers only the identifier that owns it', async () => {
   await assertFails(
     env.unauthenticatedContext().firestore()
       .doc('userIndex/a@example.com').get()
+  );
+});
+
+test('water-history archives are owner-only and capped at one year per doc', async () => {
+  const owner = asUser('uid-a');
+  const ownArchive = owner.doc('habitData/uid-a/waterHistory/2025');
+  const days = Object.fromEntries(
+    Array.from({ length: 366 }, (_, index) => [`day-${index}`, index])
+  );
+
+  await assertSucceeds(ownArchive.set({
+    days,
+    dayUpdatedAt: Object.fromEntries(
+      Array.from({ length: 366 }, (_, index) => [`day-${index}`, index])
+    ),
+    updatedAt: new Date(),
+  }));
+  await assertSucceeds(ownArchive.get());
+  await assertFails(
+    asUser('uid-b').doc('habitData/uid-a/waterHistory/2025').get()
+  );
+  await assertFails(
+    asUser('uid-b')
+      .doc('habitData/uid-a/waterHistory/2025')
+      .set({ days: { '2025-01-01': 1 }, updatedAt: new Date() })
+  );
+  await assertFails(
+    ownArchive.set({
+      days: { ...days, 'day-366': 366 },
+      updatedAt: new Date(),
+    })
   );
 });

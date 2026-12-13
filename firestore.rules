@@ -80,6 +80,14 @@ service cloud.firestore {
         && d.calories <= 10000
         && d.date is string
         && d.date.size() <= 40
+        // The metadata-free branch preserves writes from older app builds
+        // until a meal is upgraded. Once revision exists, every edit must
+        // carry a fresh timestamp and the next revision.
+        && (!('updatedAt' in d)
+          || (d.updatedAt is string && d.updatedAt.size() <= 40))
+        && (!('revision' in d)
+          || (d.revision is int && d.revision >= 1
+            && d.updatedAt is string && d.updatedAt.size() <= 40))
         && d.size() <= 20
         && (!('serving' in d) || (d.serving is string && d.serving.size() <= 200))
         && (!('category' in d) || (d.category is string && d.category.size() <= 40))
@@ -95,12 +103,48 @@ service cloud.firestore {
     }
 
     match /meals/{mealId} {
-      allow create: if signedIn() && validMeal();
+      allow create: if signedIn()
+        && validMeal()
+        && (!('revision' in request.resource.data)
+          || request.resource.data.revision == 1);
       allow update: if signedIn()
         && resource.data.uid == request.auth.uid
-        && validMeal();
-      allow read, delete: if signedIn()
-        && resource.data.uid == request.auth.uid;
+        && validMeal()
+        // Revision increments make retries and stale-client rejection
+        // independent of string timestamp formatting and device time zones.
+        && (
+          (('revision' in request.resource.data)
+            && request.resource.data.revision == resource.data.get('revision', 0) + 1)
+          || (!('revision' in request.resource.data)
+            && !('revision' in resource.data))
+        );
+      allow read: if signedIn()
+        && (resource == null || resource.data.uid == request.auth.uid);
+      allow delete: if signedIn()
+        && resource.data.uid == request.auth.uid
+        // Older clients can delete only legacy records; upgraded records
+        // require the atomic tombstone so another device cannot resurrect it.
+        && (!('revision' in resource.data)
+          || existsAfter(/databases/$(database)/documents/mealTombstones/$(request.auth.uid)/meals/$(mealId)));
+    }
+
+    // Tombstones stop a stale offline device from recreating a meal deleted
+    // from another device. They contain only the owning UID and delete time.
+    match /mealTombstones/{uid}/meals/{mealId} {
+      function validMealTombstone() {
+        return request.resource.data.keys().hasOnly(['uid', 'deletedAt'])
+          && request.resource.data.keys().hasAll(['uid', 'deletedAt'])
+          && request.resource.data.uid == uid
+          && isOwner(uid)
+          && request.resource.data.deletedAt is int;
+      }
+      allow read, delete: if signedIn() && isOwner(uid);
+      allow create: if signedIn() && validMealTombstone();
+      allow update: if signedIn()
+        && isOwner(uid)
+        && resource.data.uid == uid
+        && validMealTombstone()
+        && request.resource.data.deletedAt >= resource.data.deletedAt;
     }
 
     // ─── weightLog/{uid}/days/{day} — legacy weight history ─────────────
@@ -131,8 +175,7 @@ service cloud.firestore {
     // 50,000 habits, a water log with a million keys, or a negative goal. The
     // caps are well above any real account (20 habits, a year of water days,
     // a 5,000-unit goal) and only reject writes no real usage produces.
-    function habitShapeOk() {
-      let d = request.resource.data;
+    function habitBaseShapeOk(d) {
       return d.habits is list
         && d.habits.size() <= 20
         && d.size() <= 8
@@ -142,6 +185,62 @@ service cloud.firestore {
           || (d.waterGoal is int && d.waterGoal >= 0 && d.waterGoal <= 5000));
     }
 
+    function hasHabitSyncMetadata(d) {
+      return d.keys().hasAny([
+        'waterUpdatedAt', 'waterGoalUpdatedAt', 'deletedHabits', 'habitsUpdatedAt'
+      ]);
+    }
+
+    function versionedHabitShapeOk(d) {
+      return habitBaseShapeOk(d)
+        && d.waterUpdatedAt is map
+        && d.waterUpdatedAt.size() <= 400
+        && d.waterGoalUpdatedAt is int
+        && d.waterGoalUpdatedAt >= 0
+        && d.deletedHabits is map
+        && d.deletedHabits.size() <= 400
+        && d.habitsUpdatedAt is int
+        && d.habitsUpdatedAt >= 0;
+    }
+
+    function habitShapeOk() {
+      let d = request.resource.data;
+      // Old clients may keep writing legacy docs. They cannot update a doc
+      // after the new client has added sync metadata.
+      return habitBaseShapeOk(d)
+        && (!hasHabitSyncMetadata(d) || versionedHabitShapeOk(d));
+    }
+
+    function versionedHabitUpdateOk() {
+      let d = request.resource.data;
+      let old = resource.data;
+      return versionedHabitShapeOk(d)
+        // Legacy clients merge only the old fields and leave metadata stale.
+        // Require the matching conflict marker to change with each data group.
+        && (d.habits == old.habits
+          || d.habitsUpdatedAt > old.get('habitsUpdatedAt', 0)
+          || d.deletedHabits != old.get('deletedHabits', {}))
+        && (d.get('waterLog', {}) == old.get('waterLog', {})
+          || d.waterUpdatedAt != old.get('waterUpdatedAt', {}))
+        && (d.get('waterGoal', 0) == old.get('waterGoal', 0)
+          || d.waterGoalUpdatedAt > old.get('waterGoalUpdatedAt', 0));
+    }
+
+    // Historical water days are stored separately from the current rolling
+    // window so the lifetime log can restore after reinstall without growing
+    // `habitData.waterLog` beyond its small, bounded shape.
+    function waterHistoryShapeOk() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['days', 'dayUpdatedAt', 'updatedAt'])
+        && d.keys().hasAll(['days', 'updatedAt'])
+        && d.size() >= 2 && d.size() <= 3
+        && d.days is map
+        && d.days.size() <= 366
+        && (!('dayUpdatedAt' in d)
+          || (d.dayUpdatedAt is map && d.dayUpdatedAt.size() <= 366))
+        && d.updatedAt is timestamp;
+    }
+
     match /habitData/{uid} {
       allow read: if signedIn() && isOwner(uid);
       allow create: if signedIn() && isOwner(uid)
@@ -149,11 +248,21 @@ service cloud.firestore {
         && (request.resource.data.habits.size() <= 3 || hasPro(uid));
       allow update: if signedIn() && isOwner(uid)
         && habitShapeOk()
+        && ((!hasHabitSyncMetadata(resource.data)
+              && !hasHabitSyncMetadata(request.resource.data))
+          || versionedHabitUpdateOk())
         && (request.resource.data.habits.size() <= 3
           || (resource.data.habits is list
             && request.resource.data.habits.size() <= resource.data.habits.size())
           || hasPro(uid));
       allow delete: if signedIn() && isOwner(uid);
+
+      match /waterHistory/{year} {
+        allow read: if signedIn() && isOwner(uid);
+        allow create, update: if signedIn() && isOwner(uid)
+          && waterHistoryShapeOk();
+        allow delete: if signedIn() && isOwner(uid);
+      }
     }
 
     // ─── dietProfiles/{uid} — diet profile (goal, activity, measurements) ─
@@ -189,9 +298,9 @@ service cloud.firestore {
     // environment — never the email itself, so this collection cannot be turned
     // into a list of addresses. Each document holds { deleted_at } only.
     //
-    // It exists so delete -> re-register cannot re-claim the ₹1 intro month. It
-    // is not permanent: the offer check ignores records older than 24 months,
-    // and the backend deletes expired documents at the next account deletion.
+    // Legacy pseudonymous deletion record. Current subscription pricing does
+    // not use it; expired records are removed by the backend on a later
+    // account deletion.
     // Clients must never read or write it.
     match /deletedAccounts/{fingerprint} {
       allow read, write: if false;
