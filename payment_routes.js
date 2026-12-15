@@ -1,10 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
+const { choiceEnabled, createExternalBilling } = require('./play_external_billing');
 const { firstSubscriptionCharge, findCapturedSubscriptionPayment, sendAdminAlert } = require('./admin_alerts');
-
-const FIRST_MONTH_DAYS = 30;
-const FIRST_MONTH_PRICE = 100; // ₹1 in paise
 
 // End of the billing period the customer has ALREADY paid for, as an ISO
 // string — null when Razorpay reported no cycle, or the cycle is already over.
@@ -30,40 +28,33 @@ function registerPaymentRoutes(app, {
   razorpay, firestore, requireAuth, rateLimit, identityOf, entitlementsFor,
   introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive, playBilling,
 }) {
-  // ─── Razorpay Subscription plan (created once, cached in memory) ───────
-  // Real recurring billing needs a monthly plan. We reuse an existing matching
-  // plan if present (idempotent across redeploys) and create one otherwise.
-  let cachedPlanId = null;
-  async function getPlanId() {
-    if (!razorpay) return null;
-    if (cachedPlanId) return cachedPlanId;
-    try {
-      const plans = await razorpay.plans.all({ count: 100 });
-      const match = (plans.items || []).find(
-        (p) =>
-          p.item &&
-          p.item.amount === 4900 &&
-          p.item.name === 'MacroSnap Pro' &&
-          p.period === 'monthly' &&
-          p.interval === 1
-      );
-      if (match) {
-        cachedPlanId = match.id;
-        return match.id;
-      }
-    } catch (_) {}
-    const plan = await razorpay.plans.create({
-      period: 'monthly',
-      interval: 1,
-      item: {
-        name: 'MacroSnap Pro',
-        amount: 4900, // ₹49 in paise
-        currency: 'INR',
-        description: 'MacroSnap Pro monthly subscription',
-      },
+  const external = createExternalBilling(firestore);
+  external.register(app);
+  app.get('/payment/google-play/choice-config', requireAuth, (req, res) => {
+    res.json({ enabled: choiceEnabled() && !!razorpay && firestore.isEnabled() });
+  });
+
+  // Existing subscriptions keep their original plan.
+  const planIds = new Map();
+  async function getPlanId(period) {
+    if (!razorpay || !['monthly', 'yearly'].includes(period)) throw new Error('Invalid plan');
+    if (planIds.has(period)) return planIds.get(period);
+    const amount = period === 'yearly' ? 99900 : 9900;
+    const name = 'MacroSnap Pro ' + period;
+    let match;
+    for (let skip = 0; ; skip += 100) {
+      const page = await razorpay.plans.all({ count: 100, skip });
+      const items = page.items || [];
+      match = items.find(p => p.item?.amount === amount && p.item?.currency === 'INR' &&
+        p.item?.name === name && p.period === period && p.interval === 1);
+      if (match || items.length < 100) break;
+    }
+    const plan = match || await razorpay.plans.create({
+      period, interval: 1,
+      item: { name, amount, currency: 'INR', description: 'MacroSnap Pro ' + period + ' subscription' },
       notes: { app: 'macrosnap' },
     });
-    cachedPlanId = plan.id;
+    planIds.set(period, plan.id);
     return plan.id;
   }
 
@@ -118,15 +109,17 @@ function registerPaymentRoutes(app, {
         });
       }
 
-      // ── ₹1 is the FIRST subscription's price, not a recurring courtesy ──
-      // A cancelled account re-subscribing is an ordinary new subscription for
-      // Razorpay, so nothing there stops the ₹1 from being collected again and
-      // again. Our own ledger decides: an account that has ever paid gets the
-      // ₹49 plan from day one (no addon, no deferred start) — the same rule
-      // Spotify/YouTube/Apple apply to their intro offers.
-      const introUsed = await introUsedFor(id);
-
-      const planId = await getPlanId();
+      const planType = req.body.plan_type || 'monthly';
+      if (!['monthly', 'yearly'].includes(planType)) return res.status(400).json({ error: 'Invalid plan' });
+      const token = req.body.external_transaction_token;
+      let choiceId = null;
+      if (token) {
+        if (!choiceEnabled()) return res.status(503).json({ error: 'Alternative billing unavailable' });
+        choiceId = await external.prepare(id.uid, token, planType);
+      } else if (process.env.RAZORPAY_DIRECT_ENABLED !== 'true') {
+        return res.status(403).json({ error: 'Use the Google Play billing choice flow' });
+      }
+      const planId = await getPlanId(planType);
 
       // Attach a Razorpay customer so the hosted payment page prefills the
       // user's email (and mobile when we have one) instead of asking for them
@@ -151,40 +144,6 @@ function registerPaymentRoutes(app, {
       }
 
       const subscription = await razorpay.subscriptions.create({
-        // ── NEW accounts: FIRST MONTH ₹1 ────────────────────────────
-        // Billing for the ₹49 plan starts 30 days out, and the ₹1 is collected
-        // NOW as an upfront addon during the authorisation transaction. That is
-        // the difference between this and the old free month: the customer
-        // makes a real (small) payment today, which also authenticates the
-        // mandate without a bare ₹5 token debit. The first ₹49 charge happens
-        // at the start of the future cycle, reported by subscription.activated /
-        // subscription.charged via the webhook below.
-        //
-        // ── RETURNING accounts: ₹49 from day one ────────────────────
-        // No start_at (the first cycle is charged at authorisation) and no
-        // addon — skipping the intro price is what stops cancel → re-subscribe
-        // from costing ₹1 a month forever.
-        ...(introUsed
-          ? {}
-          : {
-              start_at: Math.floor(
-                (Date.now() + FIRST_MONTH_DAYS * 24 * 60 * 60 * 1000) / 1000
-              ),
-              // Razorpay's only cross-method way to take money at authorisation:
-              // `addons` is "the upfront amount you want to collect as part of
-              // the authorisation transaction". Kept separate from the plan so
-              // the recurring amount stays ₹49.
-              addons: [
-                {
-                  item: {
-                    name: 'First month',
-                    amount: FIRST_MONTH_PRICE,
-                    currency: 'INR',
-                    description: 'First month at ₹1, then ₹49/month',
-                  },
-                },
-              ],
-            }),
         plan_id: planId,
         // Razorpay stops charging after total_count cycles, so 12 silently
         // ended Pro (and the billing) one year after signup. 100 is Razorpay's
@@ -199,8 +158,10 @@ function registerPaymentRoutes(app, {
         // instead (verified live) so the hosted page prefills the user's
         // email/contact. The phone travels in `notes` so webhooks can still
         // map the subscription back to the user.
-        notes: { phone },
+        notes: { phone, ...(choiceId ? { play_choice_id: choiceId } : {}) },
       });
+
+      if (choiceId) await external.attach(choiceId, subscription.id);
 
       // Track the subscription → user mapping so webhooks can find the user.
       // Write BOTH Postgres (legacy) and Firestore — the Firestore-only
@@ -230,19 +191,9 @@ function registerPaymentRoutes(app, {
 
       res.json({
         subscription_id: subscription.id,
-        amount: 4900, // what auto-charges every cycle for a returning account
+        amount: planType === 'yearly' ? 99900 : 9900,
         currency: 'INR',
-        // True when THIS checkout carries the ₹1 intro (first subscription
-        // ever). The app uses it to keep the checkout description honest.
-        intro_offer: !introUsed,
-        // New accounts: month 1 costs ₹1 (charged with the mandate), month 2
-        // onwards ₹49. Returning accounts pay ₹49 from the first cycle.
-        first_month_price: introUsed ? 4900 : FIRST_MONTH_PRICE,
-        first_month_days: introUsed ? 0 : FIRST_MONTH_DAYS,
-        first_charge_at:
-          subscription.start_at
-            ? new Date(subscription.start_at * 1000).toISOString()
-            : null,
+        intro_offer: false,
         razorpay_key: process.env.RAZORPAY_KEY_ID,
       });
     } catch (e) {
@@ -302,6 +253,10 @@ function registerPaymentRoutes(app, {
 
       const id = identityOf(req);
       const payment = await razorpay.payments.fetch(razorpay_payment_id);
+      if (payment.status !== 'captured') return res.status(202).json({ error: 'payment_pending' });
+      if (razorpay_subscription_id && payment.subscription_id && payment.subscription_id !== razorpay_subscription_id) {
+        return res.status(400).json({ error: 'Payment subscription mismatch' });
+      }
 
       // ── Who owns this payment? ──────────────────────────────────────────
       // This used to REQUIRE payment.notes.phone and answer 400 without it.
@@ -371,6 +326,15 @@ function registerPaymentRoutes(app, {
       );
       if (foreignByUid || foreignById) {
         return res.status(403).json({ error: 'Payment does not belong to this account' });
+      }
+
+      if (razorpay_subscription_id) {
+        const sub = await razorpay.subscriptions.fetch(razorpay_subscription_id);
+        if (sub.notes?.play_choice_id) {
+          await external.record(sub.notes.play_choice_id, sub.id, payment);
+          try { await external.deliver(payment.id); }
+          catch (_) { console.warn('Play external report queued for retry'); }
+        }
       }
 
       // Where the activation actually landed. A response of success:true means
@@ -527,6 +491,14 @@ function registerPaymentRoutes(app, {
 
       const event = req.body;
       const eventType = event?.event || '';
+      if (eventType === 'refund.processed') {
+        const refund = event?.payload?.refund?.entity;
+        if (refund?.payment_id) {
+          await external.refund(refund.payment_id, refund);
+          try { await external.deliver(refund.id); }
+          catch (_) { console.warn('Play external refund report queued for retry'); }
+        }
+      }
       const eventAt = Number(event?.created_at) || 0;
       const sub = event?.payload?.subscription?.entity;
       let payment = event?.payload?.payment?.entity;
@@ -610,6 +582,11 @@ function registerPaymentRoutes(app, {
             .get();
           if (subDoc.exists) phone = (subDoc.data() || {}).phone || null;
         } catch (_) {}
+      }
+      if (sub?.notes?.play_choice_id && payment?.status === 'captured') {
+        await external.record(sub.notes.play_choice_id, subscriptionId, payment);
+        try { await external.deliver(payment.id); }
+        catch (_) { console.warn('Play external report queued for retry'); }
       }
       // Count actual captured charges, including renewals that do not open
       // Checkout. Both paths use the same payment ID, so retries and replays

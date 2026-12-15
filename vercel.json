@@ -2,5 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "builds": [{ "src": "server.js", "use": "@vercel/node" }],
   "routes": [{ "src": "/(.*)", "dest": "server.js" }],
-  "crons": [{ "path": "/cron/leaderboard-gc", "schedule": "0 3 * * *" }]
+  "crons": [
+    { "path": "/cron/leaderboard-gc", "schedule": "0 3 * * *" },
+    { "path": "/cron/play-external-billing", "schedule": "0 4 * * *" }
+  ]
 }

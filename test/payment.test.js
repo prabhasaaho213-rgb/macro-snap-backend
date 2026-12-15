@@ -95,10 +95,12 @@ class RazorpayStub {
       },
     };
     this.payments = {
-      fetch: async (id) =>
-        razorpayState.paymentsFetch
-          ? razorpayState.paymentsFetch(id)
-          : { id, amount: 2900, notes: { phone: 'payment@example.com' } },
+      fetch: async (id) => ({
+        status: 'captured',
+        ...(razorpayState.paymentsFetch
+          ? await razorpayState.paymentsFetch(id)
+          : { id, amount: 2900, notes: { phone: 'payment@example.com' } }),
+      }),
     };
     this.invoices = {
       all: async (query) => razorpayState.invoicesAll
@@ -154,6 +156,7 @@ Module._load = function (request, parent, isMain) {
 process.env.RAZORPAY_KEY_ID = 'rzp_test_key';
 process.env.RAZORPAY_KEY_SECRET = 'rzp_test_secret';
 process.env.RAZORPAY_WEBHOOK_SECRET = 'test_webhook_secret';
+process.env.RAZORPAY_DIRECT_ENABLED = 'true';
 delete process.env.DATABASE_URL;
 
 const app = require('../server.js');
@@ -505,28 +508,16 @@ test('create-subscription: the TOKEN identity is used — a client-sent phone/em
   );
 });
 
-test('create-subscription: first month is a ₹1 addon, ₹49 autopay starts 30 days out', async () => {
-  const before = Math.floor(Date.now() / 1000);
-  const res = makeRes();
-  await createSubscription(makeReq({ phone: '+919876543210' }), res);
-
-  assert.equal(res.statusCode, 200);
-  const created = razorpayState.lastCreate;
-  assert.equal(created.plan_id, 'plan_test_1', 'the recurring plan is the ₹49 one');
-
-  // ₹1 is collected as an upfront addon during authorisation — NOT by making
-  // the plan ₹1. A ₹1 first cycle cannot be upgraded to ₹49 later on UPI,
-  // which is how most users pay.
-  assert.equal(created.addons.length, 1);
-  assert.equal(created.addons[0].item.amount, 100, 'first month costs ₹1, not ₹0');
-  assert.equal(created.addons[0].item.currency, 'INR');
-
-  const days = (created.start_at - before) / 86400;
-  assert.ok(days > 29.9 && days < 30.1, `₹49 autopay starts 30 days out (got ${days})`);
-
-  assert.equal(res.body.amount, 4900, 'the recurring amount stays ₹49');
-  assert.equal(res.body.first_month_price, 100);
-  assert.equal(res.body.first_month_days, 30);
+test('create-subscription: monthly and yearly charge immediately without an intro', async () => {
+  for (const [plan, amount] of [['monthly', 9900], ['yearly', 99900]]) {
+    const res = makeRes();
+    await createSubscription(makeReq({ plan_type: plan }, { as: 'buyer@example.com' }), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.amount, amount);
+    assert.equal(res.body.intro_offer, false);
+    assert.ok(!('addons' in razorpayState.lastCreate));
+    assert.ok(!('start_at' in razorpayState.lastCreate));
+  }
 });
 
 test('create-subscription: a phone identity prefills the customer contact', async () => {
@@ -847,8 +838,7 @@ test('create-subscription: a returning account pays ₹49 from day one — no �
   assert.ok(!('start_at' in created), 'the first ₹49 cycle starts immediately');
   assert.equal(created.plan_id, 'plan_test_1', 'the ₹49 plan still bills');
   assert.equal(res.body.intro_offer, false);
-  assert.equal(res.body.first_month_price, 4900, 'month one costs ₹49, not ₹1');
-  assert.equal(res.body.first_month_days, 0);
+  assert.equal(res.body.amount, 9900);
 });
 
 test('create-subscription: a legacy payer (payment record, no flag) does not get ₹1 again', async () => {
