@@ -8,9 +8,13 @@
 // the Firestore rules deny all client writes to the board.
 //
 // Which facts are authoritative?
-//   * meals, habits, water — read from Firestore by the caller (the `meals`
-//     and `habitData` documents the app already mirrors), so the client cannot
-//     invent a count it did not log.
+//   * meals — paid against the server's own scan log (`scanLog/{uid}`), which
+//     only /analyze writes after a confident identification. The `meals`
+//     collection alone is NOT evidence: the app writes it, so a modified client
+//     could file three meals a day without scanning anything.
+//   * habits, water — read from the `habitData` document the app mirrors. These
+//     stay client-written (they are logged offline too), so the caps below are
+//     what limits them, not verification.
 //   * weigh-in, calorie goal — not stored server-side anywhere, so the client
 //     asserts them. Each is worth a fixed, small number of points and is
 //     hard-capped here, which is the difference that matters: the worst a
@@ -46,7 +50,9 @@ const POINTS = {
   // tampered count cannot print an unbounded week total.
   stepsPerAward: 5000,
   stepAward: 10,
-  movementDailyCap: 100,
+  // 60 points = 30,000 steps, the MAX_SCORED_DAY_STEPS ceiling below: scoring
+  // a whole day of storage-plausible steps would let one forged day pay 100.
+  movementDailyCap: 60,
 
   weighIn: 5,
 
@@ -55,10 +61,11 @@ const POINTS = {
   nutritionDailyCap: 40,
 };
 
-// Meals (30) + habits (15) + hydration (10) + movement (100) + weigh-in (5) +
-// the calorie goal (10).
-const DAILY_MAX = 170;
-const WEEK_MAX = DAILY_MAX * 7; // 1190
+// Meals (30) + habits (15) + hydration (10) + movement (60) + weigh-in (5) +
+// the calorie goal (10). Movement is 60 because a day scores at most 30,000
+// steps; the table and the app's local copy must agree on 130.
+const DAILY_MAX = 130;
+const WEEK_MAX = DAILY_MAX * 7; // 910
 
 // The states/UT keys the app offers (lib/services/leaderboard_remote.dart).
 // The key is part of the Firestore path, so it must be a known value rather
@@ -142,8 +149,10 @@ function slug(value) {
 function stateKey(value) {
   if (typeof value !== 'string') return null;
   const key = value.trim().toLowerCase();
-  return STATE_KEYS.has(key) ? key : null;
+  return STATE_KEYS.has(key) || WORLD_REGIONS.has(key) ? key : null;
 }
+
+const WORLD_REGIONS = new Set(require('./leaderboard_regions.json'));
 
 // The app offers the target in 5,000-step steps between 5k and 50k. Snapping
 // here means a client cannot send goal: 1 to make the 20-point step award free.
@@ -157,6 +166,31 @@ function stateKey(value) {
 // the 20 points are only banked once the day has caught up.
 const STEP_BASE_ALLOWANCE = 6000;
 const STEP_PER_HOUR = 2000;
+
+// The most a FULL past day could plausibly hold: the 6,000-step head start
+// plus a complete day of walking. Past days are still asserted by the client
+// (only the phone counted them), so they need a ceiling too — without one a
+// doctored sync could claim 200,000 steps for yesterday.
+const MAX_PAST_DAY_STEPS = Math.min(
+  STEP_BASE_ALLOWANCE + STEP_PER_HOUR * 24,
+  MAX_DAILY_STEP_INPUT
+);
+
+// The most steps a day can contribute to the SCORE, for every plan. Storage
+// keeps what was plausibly walked (MAX_PAST_DAY_STEPS), but 30,000 steps is
+// already a very long day, and scoring the storage ceiling would let a
+// doctored week take the full movement bucket seven days running.
+//
+// Keep this and `POINTS.movementDailyCap` consistent: 30,000 / 5,000 awards ×
+// 10 points = 60 points. test/leaderboard.test.js pins the pair.
+const MAX_SCORED_DAY_STEPS = 30000;
+
+// A day is FINAL once the day after it has also ended (IST day keys): a phone
+// that was offline, or reinstalled, gets a full day to upload what it walked,
+// and after that no client can rewrite the past.
+function stepDayFrozen(day, today) {
+  return String(day) < addDays(today, -1);
+}
 
 function stepCeiling(now) {
   const shifted = istDate(now || Date.now());
@@ -235,6 +269,10 @@ const RESERVED_NAME_KEYS = new Set([
   'macrosnaphelp',
 ]);
 
+// The control-character and bidi-override ranges are the whole point here (a
+// name must not be able to hide or reorder its own characters), so the rule
+// that warns about them does not apply.
+// eslint-disable-next-line no-control-regex
 const INVISIBLE_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g;
 
 // Letters/digits only, lowercased. This is how two names are compared for a
@@ -416,15 +454,16 @@ function isValidWeekId(value) {
   return typeof value === 'string' && WEEK_ID_PATTERN.test(value);
 }
 
-const SCOPE_PATTERN = /^(state|district)_[a-z0-9_-]+$/;
+const SCOPE_PATTERN = /^(?:(state|district)_[a-z0-9_-]+|country_[a-z]{2})$/;
 
 function isValidScope(scope) {
   return scope === 'india' || SCOPE_PATTERN.test(String(scope || ''));
 }
 
 function boardsFor(state, district) {
+  const country = /^geo-([a-z]{2})-\d+$/.exec(state)?.[1];
   return [
-    'india',
+    country ? `country_${country}` : 'india',
     `state_${state}`,
     `district_${state}_${district}`,
   ];
@@ -458,6 +497,8 @@ module.exports = {
   MAX_NAME_LENGTH,
   STEP_BASE_ALLOWANCE,
   STEP_PER_HOUR,
+  MAX_PAST_DAY_STEPS,
+  MAX_SCORED_DAY_STEPS,
   DAILY_MAX,
   WEEK_MAX,
   STATE_KEYS,
@@ -467,6 +508,7 @@ module.exports = {
   stateKey,
   normalizeStepGoal,
   stepCeiling,
+  stepDayFrozen,
   dietTargetCalories,
   publicName,
   publicAvatar,

@@ -46,23 +46,59 @@ function docRef(path) {
   };
 }
 
+function compare(value, op, target) {
+  if (op === '==') return value === target;
+  if (typeof value === 'undefined' || value === null) return false;
+  // ISO day strings and Dates both order correctly with < and >=, which is
+  // what the leaderboard's date-range meal query relies on.
+  if (op === '>=') return value >= target;
+  if (op === '<') return value < target;
+  return false;
+}
+
+function queryRef(path, filters) {
+  return {
+    where(field, op, value) {
+      return queryRef(path, [...filters, { field, op, value }]);
+    },
+    async get() {
+      const docs = docsUnder(path).filter((d) =>
+        filters.every((f) => compare((d.data() || {})[f.field], f.op, f.value))
+      );
+      return { docs, empty: docs.length === 0 };
+    },
+  };
+}
+
 function collectionRef(path) {
   return {
     doc: (id) => docRef(path + '/' + id),
     async get() {
       return { docs: docsUnder(path), empty: docsUnder(path).length === 0 };
     },
-    where(field, _op, value) {
-      const query = {
+    where(field, op, value) {
+      return queryRef(path, [{ field, op, value }]);
+    },
+    // The cleanup cron orders by document id (oldest week first) and takes a
+    // bounded batch, so the fake sorts by id the way Firestore does.
+    orderBy() {
+      const sorted = () =>
+        docsUnder(path)
+          .slice()
+          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      return {
         async get() {
+          return { docs: sorted(), empty: sorted().length === 0 };
+        },
+        limit(n) {
           return {
-            docs: docsUnder(path).filter(
-              (d) => (d.data() || {})[field] === value
-            ),
+            async get() {
+              const docs = sorted().slice(0, n);
+              return { docs, empty: docs.length === 0 };
+            },
           };
         },
       };
-      return query;
     },
   };
 }
@@ -79,6 +115,10 @@ const db = {
         ops.push(() => store.delete(ref.path));
       },
       async commit() {
+        // Real Firestore refuses a commit larger than 500 operations.
+        if (ops.length > 500) {
+          throw new Error('maximum 500 writes allowed per request');
+        }
         ops.forEach((op) => op());
       },
     };
@@ -154,6 +194,9 @@ Module._load = function (request) {
           identifier: 'a@example.com',
           phone: null,
           email: 'a@example.com',
+          // Google sign-in always carries a verified address; identityOf()
+          // only trusts an email that says so (see trustedIdentifier).
+          emailVerified: true,
           isAdmin: false,
         }),
       };
@@ -197,6 +240,8 @@ test('sync scores meals, habits and water from Firestore, not the client', async
   store.set('meals/m1', mealDoc(today + 'T09:00:00.000', 600));
   store.set('meals/m2', mealDoc(today + 'T13:00:00.000', 600));
   store.set('meals/m3', mealDoc(today + 'T20:00:00.000', 600));
+  // Meal points are paid against the server's own scan records.
+  store.set('scanLog/uid1', { days: { [today]: 3 } });
   store.set('habitData/uid1', {
     habits: [
       { completedDates: [today] },
@@ -245,6 +290,47 @@ test('sync scores meals, habits and water from Firestore, not the client', async
   }
 });
 
+test('weekly reset survives another score sync and suspension blocks entries', async () => {
+  const week = lb.isoWeek().week;
+  store.set('leaderboardModeration/uid1', { resetWeek: week });
+  const request = makeReq({
+    name: 'Asha', stateKey: 'maharashtra', districtKey: 'pune',
+    days: [{ dateKey: lb.todayKey(), weighIn: true }],
+  });
+  const reset = makeRes();
+  await routes.post['/leaderboard/sync'](request, reset);
+  assert.equal(reset.statusCode, 200);
+  assert.equal(reset.body.points, 0);
+  for (const scope of reset.body.scopes) {
+    assert.equal(store.get(`leaderboard/${week}/scopes/${scope}/entries/uid1`).points, 0);
+  }
+  store.set('leaderboardModeration/uid1', { suspended: true });
+  const blocked = makeRes();
+  await routes.post['/leaderboard/sync'](request, blocked);
+  assert.equal(blocked.statusCode, 403);
+  assert.equal(blocked.body.error, 'leaderboard_suspended');
+});
+
+test('changing country moves the user from India to the new three boards', async () => {
+  const sync = routes.post['/leaderboard/sync'];
+  const india = makeRes();
+  await sync(makeReq({ stateKey: 'maharashtra', districtKey: 'pune' }), india);
+  assert.equal(india.statusCode, 200);
+
+  const usa = makeRes();
+  await sync(makeReq({ stateKey: 'geo-us-5332921', districtKey: 'geo-5368381' }), usa);
+  assert.equal(usa.statusCode, 200);
+  assert.deepEqual(usa.body.scopes, [
+    'country_us', 'state_geo-us-5332921', 'district_geo-us-5332921_geo-5368381',
+  ]);
+  for (const scope of india.body.scopes) {
+    assert.equal(store.get(`leaderboard/${usa.body.week}/scopes/${scope}/entries/uid1`), undefined);
+  }
+  for (const scope of usa.body.scopes) {
+    assert.ok(store.get(`leaderboard/${usa.body.week}/scopes/${scope}/entries/uid1`));
+  }
+});
+
 test('client-claimed meals do not count when Firestore has none', async () => {
   const today = lb.todayKey();
   const res = makeRes();
@@ -260,6 +346,32 @@ test('client-claimed meals do not count when Firestore has none', async () => {
   assert.equal(res.statusCode, 200);
   // No meals, habits or water in Firestore → only the weigh-in scores.
   assert.equal(res.body.points, 5);
+});
+
+test('meal documents without a server scan score nothing', async () => {
+  const today = lb.todayKey();
+  for (const [i, hour] of [9, 13, 20].entries()) {
+    store.set(`meals/m${i}`, mealDoc(`${today}T${hour}:00:00.000`, 600));
+  }
+
+  // The app wrote three meals but the server never identified any food: a
+  // modified client could do exactly this to take the nutrition bucket.
+  const unbacked = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({ stateKey: 'maharashtra', districtKey: 'pune', days: [{ dateKey: today }] }),
+    unbacked
+  );
+  assert.equal(unbacked.statusCode, 200);
+  assert.equal(unbacked.body.points, 0);
+
+  // One real scan pays one meal, no matter how many documents exist.
+  store.set('scanLog/uid1', { days: { [today]: 1 } });
+  const backed = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({ stateKey: 'maharashtra', districtKey: 'pune', days: [{ dateKey: today }] }),
+    backed
+  );
+  assert.equal(backed.body.points, 10);
 });
 
 test('an absurd step count cannot exceed the daily cap', async () => {
@@ -442,6 +554,73 @@ test('GET /leaderboard/me reports a fresh account as not joined', async () => {
   assert.deepEqual(res.body.stepDays, {});
 });
 
+// A week's `scopes` collection grows with every district that scores. The
+// cleanup used to queue one delete per scope, so once that collection passed
+// 500 the whole sync failed; India alone has 700+ districts.
+test('a week with hundreds of boards still syncs', async () => {
+  const today = lb.todayKey();
+  const week = lb.isoWeek().week;
+  store.set(`leaderboard/${week}`, { week });
+  for (let i = 0; i < 600; i++) {
+    store.set(`leaderboard/${week}/scopes/district_state_district${i}`, {
+      scope: `district_state_district${i}`,
+      week,
+    });
+  }
+
+  const res = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({
+      name: 'Asha',
+      stateKey: 'maharashtra',
+      districtKey: 'pune',
+      days: [{ dateKey: today, weighIn: true }],
+    }),
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.ok(
+    store.get(`leaderboard/${week}/scopes/district_maharashtra_pune/entries/uid1`)
+  );
+});
+
+test('moving district removes the row from the board left behind', async () => {
+  const week = lb.isoWeek().week;
+  store.set('leaderboardMeta/uid1', {
+    week,
+    stateKey: 'maharashtra',
+    districtKey: 'pune',
+    moves: 0,
+    name: 'Asha',
+  });
+  store.set(`leaderboard/${week}/scopes/district_maharashtra_pune/entries/uid1`, {
+    uid: 'uid1',
+    points: 10,
+  });
+
+  const res = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({
+      name: 'Asha',
+      stateKey: 'karnataka',
+      districtKey: 'bengaluru',
+      days: [],
+    }),
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(
+    store.get(`leaderboard/${week}/scopes/district_maharashtra_pune/entries/uid1`),
+    undefined,
+    'the old district board must not keep a stale row'
+  );
+  assert.ok(
+    store.get(`leaderboard/${week}/scopes/district_karnataka_bengaluru/entries/uid1`)
+  );
+});
+
 test('the cleanup cron fails closed without the secret', async () => {
   const res = makeRes();
   await routes.get['/cron/leaderboard-gc'](makeReq({}, {}), res);
@@ -449,47 +628,135 @@ test('the cleanup cron fails closed without the secret', async () => {
   assert.equal(res.body.error, 'forbidden');
 });
 
+test('the cleanup cron rejects a wrong secret, same length included', async () => {
+  // The comparison is constant-time, so a wrong secret of the right LENGTH is
+  // the case that would otherwise be told apart by response timing.
+  for (const bad of ['test-cron-secreu', 'short', 'test-cron-secret-and-more']) {
+    for (const headers of [
+      { 'x-cron-secret': bad },
+      { authorization: 'Bearer ' + bad },
+    ]) {
+      const res = makeRes();
+      await routes.get['/cron/leaderboard-gc'](makeReq({}, headers), res);
+      assert.equal(res.statusCode, 403, 'rejected: ' + JSON.stringify(headers));
+    }
+  }
+  const ok = makeRes();
+  await routes.get['/cron/leaderboard-gc'](
+    makeReq({}, { authorization: 'Bearer test-cron-secret' }),
+    ok
+  );
+  assert.equal(ok.statusCode, 200, 'the bearer form still works');
+});
+
 // ── account-scoped steps (non-members included) ──────────────────────────
 // Steps used to reach the server only through /leaderboard/sync, which refuses
 // an account with no area — so a non-member's history died with the app data.
 
 test('steps/sync stores a non-member account\'s days and echoes them back', async () => {
+  const today = lb.todayKey();
+  const yesterday = lb.addDays(today, -1);
   const res = makeRes();
   await routes.post['/steps/sync'](
     makeReq({
       days: {
-        '2026-11-23': 8200,
-        '2026-11-24': 4100,
+        [yesterday]: 8200,
+        [today]: 4100,
         // Junk is dropped, not stored: a key that is not a day, and a
         // negative count, must never become history.
         notaday: 5,
-        '2026-11-22': -3,
+        [lb.addDays(today, -2)]: -3,
       },
     }),
     res
   );
   assert.equal(res.statusCode, 200);
   assert.deepEqual(res.body.stepDays, {
-    '2026-11-23': 8200,
-    '2026-11-24': 4100,
+    [yesterday]: 8200,
+    [today]: 4100,
   });
   assert.deepEqual(store.get('stepLog/uid1').days, {
-    '2026-11-23': 8200,
-    '2026-11-24': 4100,
+    [yesterday]: 8200,
+    [today]: 4100,
   });
 });
 
-test('steps/sync never lowers a stored day', async () => {
-  store.set('stepLog/uid1', { days: { '2026-11-24': 9000 } });
+test('steps/sync caps a past day and ignores a future one', async () => {
+  const today = lb.todayKey();
+  const yesterday = lb.addDays(today, -1);
+  const tomorrow = lb.addDays(today, 1);
   const res = makeRes();
   await routes.post['/steps/sync'](
-    makeReq({ days: { '2026-11-24': 3000, '2026-11-23': 100 } }),
+    makeReq({
+      days: { [yesterday]: 200000, [tomorrow]: 9000 },
+    }),
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(
+    res.body.stepDays[yesterday],
+    lb.MAX_PAST_DAY_STEPS,
+    'no past day can hold more than a full day of walking'
+  );
+  assert.equal(
+    res.body.stepDays[tomorrow],
+    undefined,
+    'a day that has not happened cannot be pre-loaded'
+  );
+});
+
+test('steps/sync never lowers a stored day', async () => {
+  const today = lb.todayKey();
+  const yesterday = lb.addDays(today, -1);
+  store.set('stepLog/uid1', { days: { [yesterday]: 9000 } });
+  const res = makeRes();
+  await routes.post['/steps/sync'](
+    makeReq({ days: { [yesterday]: 3000, [today]: 100 } }),
     res
   );
   assert.deepEqual(res.body.stepDays, {
-    '2026-11-24': 9000,
-    '2026-11-23': 100,
+    [yesterday]: 9000,
+    [today]: 100,
   });
+});
+
+test('steps/sync ignores a day that is already final', async () => {
+  const today = lb.todayKey();
+  const old = lb.addDays(today, -3);
+  const res = makeRes();
+  await routes.post['/steps/sync'](makeReq({ days: { [old]: 30000 } }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.stepDays[old], undefined, 'a final day cannot be back-filled');
+});
+
+test('a frozen day keeps the steps it already stored', async () => {
+  const today = lb.todayKey();
+  const old = lb.addDays(today, -3);
+  store.set('stepLog/uid1', { days: { [old]: 4000 } });
+
+  const res = makeRes();
+  await routes.post['/leaderboard/sync'](
+    makeReq({
+      stateKey: 'maharashtra',
+      districtKey: 'pune',
+      days: [{ dateKey: old, steps: 54000 }],
+    }),
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(store.get('stepLog/uid1').days[old], 4000);
+});
+
+test('a day\'s score is capped at 30,000 steps even for Pro', async () => {
+  const week = lb.isoWeek();
+  const monday = week.dates[0];
+  // The day after Monday: not frozen, and past enough that only the scoring
+  // cap applies.
+  const tuesday = lb.addDays(monday, 1);
+  const body = { days: [{ dateKey: monday, steps: 200000 }] };
+  const scored = await server._scoreWeekFacts(db, 'uid1', body, week, tuesday, null);
+  // 30,000 / 5,000 per award * 10 = 60, never the full 100 of the bucket.
+  assert.equal(scored.dayPoints[0].buckets.movement, 60);
 });
 
 test('steps/me returns the history a reinstall restores', async () => {
@@ -566,9 +833,10 @@ test('the cleanup cron deletes boards older than four weeks', async () => {
 test('the free step ceiling caps the score, not the stored history', async () => {
   const week = lb.isoWeek();
   const monday = week.dates[0];
-  // "Today" after the whole week, so the phone-clock ceiling never binds and
-  // this measures the plan's 5,000 cap and nothing else.
-  const afterWeek = lb.addDays(week.dates[6], 1);
+  // "Today" one day after Monday: the phone-clock ceiling is not the binding
+  // constraint and Monday is not frozen yet, so this measures the plan's 5,000
+  // cap and nothing else.
+  const afterWeek = lb.addDays(monday, 1);
   const body = { days: [{ dateKey: monday, steps: 20000 }] };
 
   const free = await server._scoreWeekFacts(

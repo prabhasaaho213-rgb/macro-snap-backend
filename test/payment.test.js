@@ -64,6 +64,7 @@ const razorpayState = {
   subscriptionsCreate: null,
   customersCreate: null,
   paymentsFetch: null,
+  invoicesAll: null,
 };
 class RazorpayStub {
   constructor() {
@@ -98,6 +99,10 @@ class RazorpayStub {
         razorpayState.paymentsFetch
           ? razorpayState.paymentsFetch(id)
           : { id, amount: 2900, notes: { phone: 'payment@example.com' } },
+    };
+    this.invoices = {
+      all: async (query) => razorpayState.invoicesAll
+        ? razorpayState.invoicesAll(query) : { items: [] },
     };
   }
 }
@@ -177,6 +182,7 @@ function resetState() {
   razorpayState.subscriptionsCreate = null;
   razorpayState.subscriptionsFetch = null;
   razorpayState.paymentsFetch = null;
+  razorpayState.invoicesAll = null;
 }
 beforeEach(resetState);
 
@@ -244,6 +250,74 @@ function chargedEvent(subId, notes) {
   };
 }
 const lastFsSet = (pred) => fsSets.filter(pred).slice(-1)[0];
+
+test('webhook: authentication without a payment retries and records the captured first invoice', async () => {
+  const subId = 'sub_FirstInvoice';
+  const phone = 'new-subscriber@example.com';
+  const eventAt = 1700000000;
+  uidMap[phone] = 'new-subscriber';
+  fsDocs.subscriptions = { [subId]: { uid: 'new-subscriber', phone } };
+  const body = {
+    id: 'evt_first_invoice',
+    event: 'subscription.authenticated',
+    created_at: eventAt,
+    payload: { subscription: { entity: { id: subId, status: 'authenticated' } } },
+  };
+  const request = makeReq(body, { sig: sign(body) });
+  const waiting = makeRes();
+  await webhook(request, waiting);
+  assert.equal(waiting.statusCode, 503);
+  assert.equal(waiting.body.error, 'payment_capture_pending');
+  assert.equal(await firestoreStub.get('webhookLog/' + body.id), null);
+
+  razorpayState.invoicesAll = async (query) => {
+    assert.deepEqual(query, { subscription_id: subId });
+    return { items: [
+      { subscription_id: 'sub_OtherAccount', status: 'paid', paid_at: eventAt, payment_id: 'pay_other' },
+      { subscription_id: subId, status: 'paid', paid_at: eventAt + 60, payment_id: 'pay_first' },
+    ] };
+  };
+  razorpayState.paymentsFetch = async (id) => {
+    assert.equal(id, 'pay_first');
+    return { id, amount: 100, currency: 'INR', status: 'captured', created_at: eventAt };
+  };
+  const captured = makeRes();
+  await webhook(request, captured);
+  assert.equal(captured.statusCode, 200);
+  assert.equal((await firestoreStub.get('payments/pay_first')).amount, 1);
+  assert.equal((await firestoreStub.get('users/new-subscriber')).subscribed, true);
+  assert.equal((await firestoreStub.get('webhookLog/' + body.id)).outcome, 'activated');
+  await webhook(request, makeRes());
+  assert.equal(fsSets.filter((write) => write.path === 'payments/pay_first').length, 1);
+});
+
+test('webhook: verifies an initially authorized payment with Razorpay before activating Pro', async () => {
+  const subId = 'sub_AuthorizedFirst';
+  const phone = 'new-subscriber@example.com';
+  uidMap[phone] = 'new-subscriber';
+  fsDocs.subscriptions = { [subId]: { phone } };
+  const body = {
+    id: 'evt_first_authorized',
+    event: 'subscription.authenticated',
+    created_at: 1700000000,
+    payload: {
+      subscription: { entity: { id: subId, status: 'authenticated' } },
+      payment: { entity: { id: 'pay_first', status: 'authorized', amount: 100 } },
+    },
+  };
+  const request = makeReq(body, { sig: sign(body) });
+  let status = 'authorized';
+  razorpayState.paymentsFetch = async (id) => ({ id, currency: 'INR', amount: 100, status });
+  const waiting = makeRes();
+  await webhook(request, waiting);
+  assert.equal(waiting.statusCode, 503);
+  assert.equal(await firestoreStub.get('users/new-subscriber'), null);
+  status = 'captured';
+  const captured = makeRes();
+  await webhook(request, captured);
+  assert.equal(captured.statusCode, 200);
+  assert.equal((await firestoreStub.get('users/new-subscriber')).subscribed, true);
+});
 
 // ── Webhook: signature gate ─────────────────────────────────────────────
 test('webhook: missing signature → 400', async () => {
@@ -991,4 +1065,40 @@ test('register: the stored name is bounded', async () => {
   const idx = lastFsSet((s) => s.path === 'userIndex/a@b.com');
   assert.ok(idx, 'the index doc must be written');
   assert.equal(idx.data.name.length, 40);
+});
+
+// userIndex is keyed by the email/phone identifier and resolveUid() trusts it.
+// An email/password account can sit on an address it never verified, so writing
+// that address into the index would let it claim the real owner's entry — and
+// the owner's next sign-in would restore the impostor's nickname.
+test('register: an unverified email never claims a userIndex entry', async () => {
+  uidMap['unverified@example.com'] = 'uid_mallory';
+  const req = makeReq({ email: 'unverified@example.com', name: 'Mallory' });
+  req.user = {
+    uid: 'uid_mallory',
+    email: 'unverified@example.com',
+    email_verified: false,
+  };
+  const res = makeRes();
+  await register(req, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.ok(
+    !fsSets.some((s) => s.path === 'userIndex/unverified@example.com'),
+    'an unverified address must not be indexed'
+  );
+  assert.ok(
+    fsSets.some((s) => s.path === 'users/uid_mallory'),
+    'the account profile is still mirrored under its own uid'
+  );
+});
+
+test('register: a verified email is still indexed', async () => {
+  uidMap['verified@example.com'] = 'uid_verified';
+  const res = makeRes();
+  await register(makeReq({ email: 'verified@example.com', name: 'Asha' }), res);
+  assert.ok(
+    fsSets.some((s) => s.path === 'userIndex/verified@example.com'),
+    'Google sign-in always arrives verified and must keep working'
+  );
 });

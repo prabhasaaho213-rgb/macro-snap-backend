@@ -197,7 +197,8 @@ const confidentGeminiFetch = async () => ({
 });
 global.fetch = confidentGeminiFetch;
 
-const app = require('../server.js');
+// Import for its side effect: the server registers every route on load.
+require('../server.js');
 
 beforeEach(() => {
   for (const k of Object.keys(fsDocs)) delete fsDocs[k];

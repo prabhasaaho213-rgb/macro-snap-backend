@@ -6,17 +6,35 @@ const assert = require('node:assert/strict');
 const lb = require('../leaderboard');
 
 test('the daily table matches the app exactly', () => {
-  assert.equal(lb.DAILY_MAX, 170);
-  assert.equal(lb.WEEK_MAX, 1190);
+  assert.equal(lb.DAILY_MAX, 130);
+  assert.equal(lb.WEEK_MAX, 910);
   assert.equal(lb.POINTS.meal, 10);
   assert.equal(lb.POINTS.habit, 5);
   assert.equal(lb.POINTS.stepsPerAward, 5000);
   assert.equal(lb.POINTS.stepAward, 10);
-  assert.equal(lb.POINTS.movementDailyCap, 100);
+  assert.equal(lb.POINTS.movementDailyCap, 60);
   assert.equal(lb.POINTS.weighIn, 5);
+  // The movement cap and the scoring ceiling describe the same rule.
+  assert.equal(
+    (lb.MAX_SCORED_DAY_STEPS / lb.POINTS.stepsPerAward) * lb.POINTS.stepAward,
+    lb.POINTS.movementDailyCap
+  );
 });
 
-test('a full day is worth 170 and never more', () => {
+test('a full day is worth 130 and never more', () => {
+  const full = lb.scoreDay({
+    mealCount: 3,
+    calorieGoalMet: true,
+    completedHabits: 3,
+    waterGlasses: 8,
+    waterGoal: 8,
+    steps: 200000,
+    stepGoal: 10000,
+    weighedIn: true,
+  });
+  assert.equal(full.points, lb.DAILY_MAX);
+  assert.equal(full.buckets.movement, 60);
+
   const day = lb.scoreDay({
     mealCount: 3,
     calorieGoalMet: true,
@@ -64,8 +82,8 @@ test('movement pays 10 for every complete 5,000 steps', () => {
     lb.scoreDay({ steps: 5000, stepGoal: 50000 }).buckets.movement,
     10
   );
-  // A corrupt count is capped at the movement ceiling (50,000 steps).
-  assert.equal(lb.scoreDay({ steps: 200000 }).buckets.movement, 100);
+  // A corrupt count is capped at the movement ceiling (30,000 steps, 60 pts).
+  assert.equal(lb.scoreDay({ steps: 200000 }).buckets.movement, 60);
   // A goal outside the offered range is replaced by the default.
   assert.equal(lb.normalizeStepGoal(1), 10000);
   assert.equal(lb.normalizeStepGoal(2500), 5000);

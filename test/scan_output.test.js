@@ -68,6 +68,59 @@ const {
   totalGramsFrom,
 } = app._scanSanitizers;
 
+const { scanRequest, parseScanCorrection, verifyScanCorrection, parseScanResponse } = require('../gemini_prompts');
+
+test('older clients can still recheck a detected item', () => {
+  const correction = parseScanCorrection(
+    JSON.stringify({ index: 1, detectedName: 'Tofu', name: 'Paneer' }), 12,
+  );
+  assert.ok(scanRequest('image-data', correction).contents[0].parts[0].text.includes('Paneer'));
+  verifyScanCorrection({ dishes: [{ name: 'Rice' }, { name: 'paneer' }] }, correction);
+  assert.throws(() => verifyScanCorrection({ dishes: [{ name: 'Tofu' }] }, correction));
+});
+
+test('rechecks carry bounded names and require matching dishes in order', () => {
+  const correction = parseScanCorrection(
+    JSON.stringify({ index: 1, name: 'Paneer', dishes: ['Rice', 'Tofu'] }), 12,
+  );
+  const prompt = scanRequest('image-data', correction).contents[0].parts[0].text;
+  assert.ok(prompt.includes('Paneer'));
+  const scan = { dishes: [{ name: 'Rice' }, { name: 'paneer' }] };
+  verifyScanCorrection(scan, correction);
+  assert.equal(scan.dishes[1].name, 'Paneer');
+  assert.throws(() => verifyScanCorrection(
+    { dishes: [{ name: 'Paneer' }, { name: 'Rice' }] }, correction,
+  ), /could not verify/);
+  assert.throws(() => parseScanCorrection({ index: 2, name: 'Paneer', dishes: ['Rice'] }, 12));
+  assert.throws(() => parseScanCorrection({ index: 0, name: '', dishes: ['Rice'] }, 12));
+  assert.equal(parseScanCorrection(null, 12), null);
+});
+
+test('scan asks Gemini for structured image results with the app nutrition fields', () => {
+  const request = scanRequest('image-data');
+  const { responseMimeType, responseSchema } = request.generationConfig;
+  assert.equal(responseMimeType, 'application/json');
+  assert.equal(request.contents[0].parts[1].inlineData.data, 'image-data');
+  assert.deepEqual(responseSchema.required, ['description', 'confidence', 'total_grams', 'dishes']);
+  const dish = responseSchema.properties.dishes.items;
+  assert.equal(dish.properties.calories_per_100g.type, 'INTEGER');
+  assert.ok(dish.required.includes('grams'));
+  assert.ok(dish.required.includes('ingredients'));
+});
+
+test('scan reads JSON parts while skipping Gemini thought text', () => {
+  function result(parts) {
+    return { candidates: [{ content: { parts } }] };
+  }
+  assert.deepEqual(parseScanResponse(result([
+    { thought: true, text: 'internal text' },
+    { text: '{"dishes":' },
+    { text: '[]}' },
+  ])), { dishes: [] });
+  assert.throws(() => parseScanResponse(result([{ text: '[]' }])), /Invalid scan response/);
+  assert.throws(() => parseScanResponse(result([{ thought: true, text: 'internal text' }])), /Empty response/);
+});
+
 test('numOr reads a number out of the model\'s usual slips', () => {
   assert.equal(numOr(250), 250);
   assert.equal(numOr('250'), 250);

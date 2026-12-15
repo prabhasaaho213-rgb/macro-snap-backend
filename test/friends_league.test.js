@@ -66,6 +66,15 @@ function collectionRef(path) {
 
 const db = {
   collection: (name) => collectionRef(name),
+  async runTransaction(work) {
+    const writes = [];
+    const result = await work({
+      get: (ref) => ref.get(),
+      set: (ref, data) => writes.push(() => ref.set(data)),
+    });
+    for (const write of writes) await write();
+    return result;
+  },
   batch() {
     const ops = [];
     return {
@@ -235,6 +244,38 @@ test('creating a league requires Pro', async () => {
   );
 });
 
+test('open district squad uses stored area and joins idempotently', async () => {
+  const route = routes.post['/friends/open-squad'];
+  let res = makeRes();
+  await route(makeReq({ displayName: 'Asha', districtKey: 'fake' }), res);
+  assert.equal(res.statusCode, 409);
+  assert.equal(res.body.error, 'join_district_first');
+
+  store.set('leaderboardMeta/uid1', {
+    joined: true, stateKey: 'maharashtra', districtKey: 'pune',
+  });
+  res = makeRes();
+  await route(makeReq({ displayName: 'Asha', districtKey: 'fake' }), res);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  const league = res.body.league;
+  assert.equal(league.code, '');
+  assert.equal(league.rows.length, 1);
+  assert.equal(league.rows[0].name, 'Asha');
+  assert.ok(league.id.startsWith('open_'));
+  assert.equal(store.get('friendLeagues/' + league.id).districtKey, 'pune');
+
+  res = makeRes();
+  await route(makeReq({ displayName: 'Asha' }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.alreadyMember, true);
+  assert.equal(res.body.league.memberCount, 1);
+
+  const left = makeRes();
+  await routes.post['/friends/leave'](makeReq({ leagueId: league.id }), left);
+  assert.equal(left.statusCode, 200, JSON.stringify(left.body));
+  assert.equal(left.body.deleted, true);
+});
+
 test('a Pro account can create a league with a shareable code', async () => {
   const res = makeRes();
   await routes.post['/friends/league'](
@@ -309,7 +350,7 @@ test('joining needs Pro, a real code and a well-formed one', async () => {
 });
 
 test('the board is private to its members', async () => {
-  const league = await createLeague();
+  await createLeague();
   asUser('uid2', 'b@example.com');
   proUser('uid2', 'Ravi');
 
@@ -327,6 +368,9 @@ test('syncing writes one server-scored row per league', async () => {
   store.set('meals/m1', { uid: 'uid1', date: today + 'T09:00:00.000', calories: 500 });
   store.set('meals/m2', { uid: 'uid1', date: today + 'T13:00:00.000', calories: 500 });
   store.set('meals/m3', { uid: 'uid1', date: today + 'T20:00:00.000', calories: 500 });
+  // Meal points are paid against the server's scan log, exactly as on the
+  // public board — a league is a smaller audience, never an easier rule.
+  store.set('scanLog/uid1', { days: { [today]: 3 } });
 
   const res = makeRes();
   await routes.post['/friends/sync'](

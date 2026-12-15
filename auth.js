@@ -26,12 +26,17 @@ function bearerToken(req) {
 // Verifies a Firebase ID token. Returns the decoded claims, or null when the
 // token is missing, malformed, expired, revoked — or the Admin SDK is not
 // available to check it (fail closed).
+//
+// checkRevoked: a disabled or signed-out account must stop working immediately.
+// Without it the Admin SDK only checks the signature and expiry, so a token
+// minted before the account was disabled kept full access for up to an hour.
+// The cost is one extra lookup per request, which is what revocation means.
 async function verifyIdToken(token) {
   if (!token) return null;
   const admin = firestore.getAdmin ? firestore.getAdmin() : null;
   if (!admin) return null;
   try {
-    return await admin.auth().verifyIdToken(token);
+    return await admin.auth().verifyIdToken(token, true);
   } catch (_) {
     return null;
   }

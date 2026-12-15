@@ -12,7 +12,6 @@
 // (npm run test:rules does exactly that.)
 
 const test = require('node:test');
-const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -22,21 +21,8 @@ const {
   assertSucceeds,
 } = require('@firebase/rules-unit-testing');
 
-// The canonical rules live with the app. These tests were written for the
-// monorepo layout (`backend/../app`) but the backend is also published as its
-// own repo, where that path does not exist — so resolve the first candidate
-// that is actually there instead of failing at require time.
-const RULES_PATH = [
-  path.join(__dirname, '..', '..', 'app', 'firestore.rules'), // monorepo
-  path.join(__dirname, '..', '..', '..', 'firestore.rules'), // work/ root copy
-  path.join(__dirname, '..', '..', 'firestore.rules'), // backend repo copy
-].find((p) => fs.existsSync(p));
-if (!RULES_PATH) {
-  throw new Error(
-    'firestore.rules not found — looked in the monorepo, the work/ root and '
-      'the backend repo'
-  );
-}
+// pretest:rules stages the canonical app rules here when both repos are present.
+const RULES_PATH = path.join(__dirname, '..', '..', 'firestore.rules');
 const RULES = fs.readFileSync(RULES_PATH, 'utf8');
 
 let env;
@@ -155,34 +141,208 @@ test('a meal cannot be moved to another account on update', async () => {
   await assertFails(asUser('uid-a').doc('meals/m1').update({ uid: 'uid-b' }));
 });
 
-// ─── Weigh-in evidence ───────────────────────────────────────────────────
-
-test('today\'s weight document is owner-only and bounded', async () => {
+test('legacy meal clients keep working until a record is versioned', async () => {
   const db = asUser('uid-a');
-  const own = db.doc('weightLog/uid-a/days/2026-11-22');
-  const other = asUser('uid-b').doc('weightLog/uid-a/days/2026-11-22');
+  const legacy = db.doc('meals/legacy');
+  await assertSucceeds(legacy.set(meal('uid-a')));
+  await assertSucceeds(legacy.update({ calories: 230 }));
+  await assertSucceeds(legacy.delete());
 
-  await assertSucceeds(own.set({ date: '2026-11-22', kg: 72.5 }));
-  await assertSucceeds(own.get());
+  const current = db.doc('meals/current');
+  await assertSucceeds(current.set({
+    ...meal('uid-a'),
+    updatedAt: '2026-12-13T10:00:00.000Z',
+    revision: 1,
+  }));
+  await assertFails(current.set(meal('uid-a')));
+  await assertFails(current.delete());
+  await assertSucceeds(current.update({
+    calories: 240,
+    updatedAt: '2026-12-13T10:01:00.000Z',
+    revision: 2,
+  }));
 
-  // A nonsensical weight, a bad date or another account's document is refused.
-  await assertFails(own.set({ date: '2026-11-22', kg: 600 }));
-  await assertFails(own.set({ date: '2026-11-22', kg: -1 }));
-  await assertFails(own.set({ date: 'yesterday', kg: 72 }));
-  await assertFails(other.set({ date: '2026-11-22', kg: 72 }));
-  await assertFails(other.get());
+  const marker = db.doc('mealTombstones/uid-a/meals/current');
+  await assertSucceeds(db.runTransaction(async (transaction) => {
+    transaction.set(marker, { uid: 'uid-a', deletedAt: 1797160000000 });
+    transaction.delete(current);
+  }));
 });
 
-// ─── Weight evidence is not a leaderboard back door ──────────────────────
+test('legacy habit writes work, but stale writes cannot alter versioned fields', async () => {
+  const ref = asUser('uid-a').doc('habitData/uid-a');
+  await assertSucceeds(ref.set({
+    habits: [{ id: 'h1' }],
+    waterLog: { '2026-12-13': 1 },
+    waterGoal: 8,
+  }));
+  await assertSucceeds(ref.update({ waterGoal: 9 }));
 
-test('a bogus extra field is refused on the weight document', async () => {
-  const db = asUser('uid-a');
+  await assertSucceeds(ref.set({
+    habits: [{ id: 'h1', updatedAt: '2026-12-13T10:00:00.000Z' }],
+    habitsUpdatedAt: 1797165600000,
+    waterLog: { '2026-12-13': 1 },
+    waterUpdatedAt: { '2026-12-13': 1797165600000 },
+    waterGoal: 9,
+    waterGoalUpdatedAt: 1797165600000,
+    deletedHabits: {},
+  }));
+
+  await assertFails(ref.update({
+    habits: [{ id: 'h1', updatedAt: '2026-12-13T10:02:00.000Z' }],
+  }));
+  await assertFails(ref.update({
+    waterLog: { '2026-12-13': 2 },
+  }));
+  await assertSucceeds(ref.update({
+    habits: [{ id: 'h1', updatedAt: '2026-12-13T10:02:00.000Z' }],
+    habitsUpdatedAt: 1797165720000,
+  }));
+  await assertSucceeds(ref.update({
+    waterLog: { '2026-12-13': 2 },
+    waterUpdatedAt: { '2026-12-13': 1797165720000 },
+  }));
+});
+
+// ─── Legacy weight history ───────────────────────────────────────────────
+// No client release writes weightLog any more (weight history lives in
+// WeightStore), and the backend no longer scores from it: a weigh-in is the
+// sync's own flag. The collection stays owner-readable and is NOT
+// client-writable, so a modified app cannot file weigh-in "proof" for every
+// day of the week.
+test('weightLog is owner-readable and never client-written', async () => {
+  const day = '2026-11-22';
+  await seed((admin) =>
+    admin.doc(`weightLog/uid-a/days/${day}`).set({ date: day, kg: 72.5 })
+  );
+  const own = asUser('uid-a').doc(`weightLog/uid-a/days/${day}`);
+  const other = asUser('uid-b').doc(`weightLog/uid-a/days/${day}`);
+
+  await assertSucceeds(own.get());
+  await assertFails(other.get());
+
+  await assertFails(own.set({ date: day, kg: 72.5 }));
+  await assertFails(own.update({ kg: 72.5 }));
+  await assertFails(own.delete());
   await assertFails(
-    db.doc('weightLog/uid-a/days/2026-11-22').set({
-      date: '2026-11-22',
+    asUser('uid-a').doc('weightLog/uid-a/days/2026-11-23').set({
+      date: '2026-11-23',
       kg: 72,
       points: 630,
-      note: 'x'.repeat(500),
+    })
+  );
+});
+
+// ─── Server-written collections the current backend relies on ────────────
+// The 1.5.24 backend keeps join state in leaderboardMeta, scores from stepLog
+// and stores meal photos in mealPhotos. A client that could read or write any
+// of them could rewrite its own score or another account's history.
+
+test('leaderboardMeta and stepLog are invisible and unwritable', async () => {
+  await seed(async (admin) => {
+    await admin.doc('leaderboardMeta/uid-a').set({
+      joined: true,
+      week: WEEK,
+      stateKey: 'maharashtra',
+      districtKey: 'pune',
+    });
+    await admin.doc('stepLog/uid-a').set({ days: { '2026-11-22': 9000 } });
+  });
+
+  const db = asUser('uid-a');
+  await assertFails(db.doc('leaderboardMeta/uid-a').get());
+  await assertFails(db.doc('leaderboardMeta/uid-a').set({ joined: true }));
+  await assertFails(db.doc('leaderboardMeta/uid-a').update({ joined: false }));
+
+  await assertFails(db.doc('stepLog/uid-a').get());
+  await assertFails(
+    db.doc('stepLog/uid-a').set({ days: { '2026-11-22': 200000 } })
+  );
+  await assertFails(asUser('uid-b').doc('stepLog/uid-a').get());
+});
+
+test('meal photos are server-only', async () => {
+  await seed((admin) =>
+    admin.doc('mealPhotos/uid-a:m1').set({ uid: 'uid-a', url: 'x' })
+  );
+  const db = asUser('uid-a');
+  await assertFails(db.doc('mealPhotos/uid-a:m1').get());
+  await assertFails(db.doc('mealPhotos/uid-a:m1').set({ uid: 'uid-a', url: 'y' }));
+  await assertFails(asUser('uid-b').doc('mealPhotos/uid-a:m1').delete());
+});
+
+test('payments and subscriptions are owner-readable, server-written', async () => {
+  await seed(async (admin) => {
+    await admin.doc('payments/p1').set({ uid: 'uid-a', amount: 4900 });
+    await admin.doc('subscriptions/s1').set({ uid: 'uid-a', status: 'active' });
+  });
+
+  await assertSucceeds(asUser('uid-a').doc('payments/p1').get());
+  await assertFails(asUser('uid-b').doc('payments/p1').get());
+  await assertFails(
+    asUser('uid-a').doc('payments/p1').set({ uid: 'uid-a', amount: 0 })
+  );
+
+  await assertSucceeds(asUser('uid-a').doc('subscriptions/s1').get());
+  await assertFails(asUser('uid-b').doc('subscriptions/s1').get());
+  await assertFails(
+    asUser('uid-a').doc('subscriptions/s1').update({ status: 'none' })
+  );
+});
+
+test('userIndex answers only the identifier that owns it', async () => {
+  await seed((admin) =>
+    admin.doc('userIndex/a@example.com').set({ uid: 'uid-a', name: 'Asha' })
+  );
+
+  await assertSucceeds(
+    asUser('uid-a', { email: 'a@example.com' })
+      .doc('userIndex/a@example.com')
+      .get()
+  );
+  await assertFails(
+    asUser('uid-b', { email: 'b@example.com' })
+      .doc('userIndex/a@example.com')
+      .get()
+  );
+  await assertFails(
+    asUser('uid-a', { email: 'a@example.com' })
+      .doc('userIndex/a@example.com')
+      .set({ uid: 'uid-b' })
+  );
+  await assertFails(
+    env.unauthenticatedContext().firestore()
+      .doc('userIndex/a@example.com').get()
+  );
+});
+
+test('water-history archives are owner-only and capped at one year per doc', async () => {
+  const owner = asUser('uid-a');
+  const ownArchive = owner.doc('habitData/uid-a/waterHistory/2025');
+  const days = Object.fromEntries(
+    Array.from({ length: 366 }, (_, index) => [`day-${index}`, index])
+  );
+
+  await assertSucceeds(ownArchive.set({
+    days,
+    dayUpdatedAt: Object.fromEntries(
+      Array.from({ length: 366 }, (_, index) => [`day-${index}`, index])
+    ),
+    updatedAt: new Date(),
+  }));
+  await assertSucceeds(ownArchive.get());
+  await assertFails(
+    asUser('uid-b').doc('habitData/uid-a/waterHistory/2025').get()
+  );
+  await assertFails(
+    asUser('uid-b')
+      .doc('habitData/uid-a/waterHistory/2025')
+      .set({ days: { '2025-01-01': 1 }, updatedAt: new Date() })
+  );
+  await assertFails(
+    ownArchive.set({
+      days: { ...days, 'day-366': 366 },
+      updatedAt: new Date(),
     })
   );
 });
