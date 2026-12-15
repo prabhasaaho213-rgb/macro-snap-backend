@@ -32,8 +32,10 @@ service cloud.firestore {
       let userPath = /databases/$(database)/documents/users/$(uid);
       return request.auth.token.admin == true
         || (exists(userPath) && (
-          get(userPath).data.subscribed == true
-          || (get(userPath).data.pro_until_at is timestamp
+          get(userPath).data.get('subscribed', false) == true
+          || (get(userPath).data.get('play_pro_until_at', null) is timestamp
+            && get(userPath).data.play_pro_until_at > request.time)
+          || (get(userPath).data.get('pro_until_at', null) is timestamp
             && get(userPath).data.pro_until_at > request.time)
         ));
     }

@@ -51,6 +51,11 @@ async function requireAuth(req, res, next) {
       message: 'Sign in to use this feature.',
     });
   }
+  // Email/password accounts must prove ownership before accessing legacy
+  // records keyed by email, including when calling the API outside the app.
+  if (claims.email && claims.email_verified !== true) {
+    return res.status(403).json({ error: 'email_not_verified' });
+  }
   req.user = claims;
   return next();
 }

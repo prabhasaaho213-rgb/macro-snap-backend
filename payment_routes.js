@@ -28,7 +28,7 @@ function paidCycleEnd(sub) {
 
 function registerPaymentRoutes(app, {
   razorpay, firestore, requireAuth, rateLimit, identityOf, entitlementsFor,
-  introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive,
+  introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive, playBilling,
 }) {
   // ─── Razorpay Subscription plan (created once, cached in memory) ───────
   // Real recurring billing needs a monthly plan. We reuse an existing matching
@@ -771,7 +771,9 @@ function registerPaymentRoutes(app, {
   async function paymentStatusHandler(req, res) {
     try {
       // Identity from the token — the URL no longer carries an identifier.
-      const phone = identityOf(req).identifier;
+      const identity = identityOf(req);
+      const phone = identity.identifier;
+      const play = await playBilling?.status(identity.uid);
       // Firestore first (DB-less deployment's source of truth), Postgres
       // fallback — same pattern as /subscription/status.
       let subscribed = false;
@@ -833,6 +835,10 @@ function registerPaymentRoutes(app, {
         }
         payment = payments.rows[0] || null;
         if (payment) introUsed = true;
+      }
+      if (!subscribed && play?.active) {
+        subscribed = true;
+        proUntil = play.until;
       }
       res.json({
         subscribed,

@@ -35,21 +35,39 @@ pull request to `main`; the rules suite runs as a second job with Java 17.
 - **Razorpay** (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`) — subscriptions and
   webhooks; the webhook signature is verified against the raw body.
 
-### The Postgres ↔ Firestore split is frozen, not half-migrated
+### Data stores
 
-Meals were mirrored into Firestore as "phase 1" of a migration that was never
-finished. That is now the settled shape, not a work in progress: Postgres stays
-authoritative for anything money- or history-critical (payments, subscriptions,
-meal rows), Firestore is authoritative for what the app reads on device. A new
-write that both stores need must be written to both, in that order, and a
-failure in the Firestore half must not roll back a committed payment. There is
-no scheduled cutover; a future migration is a project of its own.
+Firestore serves the app's synced data and Play entitlements. PostgreSQL remains
+available for legacy records when configured. Meal edits sync on launch/resume
+with per-record conflict handling. Retire the legacy store only after auditing
+and migrating its remaining records and verifying backups.
+
+## Play setup
+
+Create the monthly and yearly subscription products and activate their base
+plans and regional prices in Play Console. Enable the Android Publisher API
+and grant the service account access to the app and subscription verification.
+Configure authenticated Pub/Sub push to
+`/payment/google-play/notifications` with the matching
+`PLAY_PUSH_AUDIENCE` and `PLAY_PUSH_SERVICE_ACCOUNT`.
+
+With credentials securely supplied to the environment, run
+`node tools/check_play_setup.js` or `npm run check:play`. It checks product
+availability and configuration presence. Send a Play Console test message
+and verify delivery in backend logs separately. Test purchases, pending
+payments, renewals, cancellation, expiry, restore, refunds and account switching
+with license testers before release.
+
+Gemini usage is logged as aggregate token counts. Set the optional input and
+output USD-per-million variables to the actual model and tier prices for
+approximate cost estimates. Chat and diet generation have daily per-account
+limits, and AI routes require the shared rate-limit store.
 
 ## Layout
 
 ```
 server.js          app setup, middleware, and remaining feature routes
-payment_routes.js  Razorpay checkout, verification, webhooks and payment status
+payment_routes.js  legacy Razorpay verification, webhooks and payment status
 gemini_prompts.js   scan schema and prompts for scanning, meal plans and Guru
 auth.js            Firebase ID-token verification (checkRevoked on) + identityOf
 leaderboard.js     scoring table, week/day keys, name keys, board paths

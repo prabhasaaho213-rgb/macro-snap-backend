@@ -39,6 +39,7 @@ const sharpStub = (buf) => {
 // the stub reports exactly that for the uids in `subscribedUids` (and an empty
 // doc for everyone else, i.e. a free user).
 const subscribedUids = new Set(['uidPro']);
+const quotaDocs = new Map();
 const firestoreStub = {
   init: () => true,
   isEnabled: () => true,
@@ -46,8 +47,13 @@ const firestoreStub = {
   set: async () => true,
   del: async () => true,
   getDb: () => ({
+    runTransaction: async fn => fn({
+      get: async ref => ({ exists: quotaDocs.has(ref.id), data: () => quotaDocs.get(ref.id) }),
+      set: (ref, data) => quotaDocs.set(ref.id, data),
+    }),
     collection: () => ({
       doc: (id) => ({
+        id,
         get: async () => {
           const subscribed = subscribedUids.has(id);
           return { exists: subscribed, data: () => (subscribed ? { subscribed: true } : {}) };
@@ -124,6 +130,7 @@ function makeRes() {
 }
 
 beforeEach(() => {
+  quotaDocs.clear();
   gemini.prompts.length = 0;
   gemini.replies.length = 0;
 });

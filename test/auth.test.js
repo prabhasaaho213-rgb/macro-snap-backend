@@ -243,6 +243,11 @@ const istDay = (t = Date.now()) => new Date(t + IST_OFFSET_MS).toISOString().sli
 // fails this test instead of quietly shipping as an open door.
 const PROTECTED = [
   ['post', '/analyze'],
+  ['post', '/analyze/text'],
+  ['post', '/scan/consume'],
+  ['post', '/payment/google-play/verify'],
+  ['get', '/food/barcode/:code'],
+  ['post', '/food/submissions'],
   ['post', '/generate-diet-plan'],
   ['post', '/register'],
   ['get', '/user/profile'],
@@ -316,7 +321,7 @@ test('auth: a valid token passes and identifies the caller', async () => {
   const res = makeRes();
   await callRoute('get', '/me/entitlements', makeReq({}, 'token-a'), res);
   assert.equal(res.statusCode, 200);
-  assert.equal(res.body.scans_limit, 3);
+  assert.equal(res.body.scans_limit, 0);
 });
 
 test('auth: the unprotected endpoints stay unprotected', () => {
@@ -360,49 +365,45 @@ test('auth: /me/referral-code ignores any identifier in the URL', async () => {
   assert.equal(fsDocs.users.uidA, undefined, 'the URL identifier must be ignored');
 });
 
-// ── Server-authoritative scan limits: 3 free per IST day ────────────────
-test('entitlements: reports the free daily allowance and the IST reset', async () => {
+// Pro-only, shared photo and barcode allowance.
+function grantPro() {
+  fsDocs.users = { ...(fsDocs.users || {}), uidA: { subscribed: true } };
+}
+
+test('entitlements: free accounts have no scan allowance and reset at IST midnight', async () => {
   const res = makeRes();
   await callRoute('get', '/me/entitlements', makeReq({}, 'token-a'), res);
-
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.subscribed, false);
-  assert.equal(res.body.scans_used, 0);
-  assert.equal(res.body.scans_limit, 3);
-  assert.equal(res.body.scans_remaining, 3);
-  assert.equal(res.body.scan_day, istDay(), 'the day key is the IST day');
-
-  // The reset is the next IST midnight — not UTC midnight, which would hand
-  // Indian users their new allowance at 5:30 AM.
-  const istReset = new Date(new Date(res.body.reset_at).getTime() + IST_OFFSET_MS);
-  assert.equal(istReset.toISOString().slice(11, 19), '00:00:00');
-  assert.ok(new Date(res.body.reset_at).getTime() > Date.now());
+  assert.equal(res.body.scans_limit, 0);
+  assert.equal(res.body.scans_remaining, 0);
+  assert.equal(res.body.scan_day, istDay());
+  const reset = new Date(new Date(res.body.reset_at).getTime() + IST_OFFSET_MS);
+  assert.equal(reset.toISOString().slice(11, 19), '00:00:00');
 });
 
-test('analyze: 3 free scans per day, then 403 scan_limit_reached', async () => {
-  for (let i = 1; i <= 3; i++) {
+test('analyze: free users are denied and Pro shares ten scans with barcode', async () => {
+  const denied = makeRes();
+  await callRoute('post', '/analyze', makeReq({}, 'token-a'), denied);
+  assert.equal(denied.statusCode, 403);
+  assert.equal(denied.body.error, 'pro_required');
+  grantPro();
+  for (let i = 1; i <= 10; i++) {
     const res = makeRes();
-    await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
-    assert.equal(res.statusCode, 200, `scan ${i} must be allowed`);
+    const route = i % 2 ? '/analyze' : '/scan/consume';
+    await callRoute('post', route, makeReq({ body: { kind: 'barcode' } }, 'token-a'), res);
+    assert.equal(res.statusCode, 200);
     assert.equal(res.body.scans_used, i);
-    assert.equal(res.body.scans_limit, 3);
-    assert.equal(res.body.scans_remaining, 3 - i);
-    assert.equal(res.body.subscribed, false);
-    assert.ok(res.body.reset_at, 'the response must carry the reset time');
+    assert.equal(res.body.scans_remaining, 10 - i);
   }
-  assert.equal(fsDocs.users.uidA.scanCount, 3);
-  assert.equal(fsDocs.users.uidA.scanDay, istDay());
-
-  const fourth = makeRes();
-  await callRoute('post', '/analyze', makeReq({}, 'token-a'), fourth);
-  assert.equal(fourth.statusCode, 403);
-  assert.equal(fourth.body.error, 'scan_limit_reached');
-  assert.equal(fourth.body.scans_used, 3);
-  assert.equal(fourth.body.scans_limit, 3);
-  assert.equal(fourth.body.scans_remaining, 0);
+  const last = makeRes();
+  await callRoute('post', '/analyze', makeReq({}, 'token-a'), last);
+  assert.equal(last.statusCode, 403);
+  assert.equal(last.body.error, 'scan_limit_reached');
 });
 
 test('analyze: the AI total weight becomes the starting serving', async () => {
+  grantPro();
   geminiSays({
     description: 'two boiled eggs',
     confidence: 0.94,
@@ -426,6 +427,7 @@ test('analyze: the AI total weight becomes the starting serving', async () => {
 });
 
 test('analyze: a wild or missing total_grams is clamped, never trusted blindly', async () => {
+  grantPro();
   geminiSays({
     description: 'comically large plate',
     confidence: 0.9,
@@ -467,7 +469,7 @@ test('analyze: a wild or missing total_grams is clamped, never trusted blindly',
 });
 
 test('analyze: a stale count from yesterday (IST) never blocks today', async () => {
-  fsDocs.users = { uidA: { scanCount: 3, scanDay: '2020-01-01' } };
+  fsDocs.users = { uidA: { subscribed: true, scanCount: 10, scanDay: '2020-01-01' } };
   const res = makeRes();
   await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
 
@@ -476,35 +478,23 @@ test('analyze: a stale count from yesterday (IST) never blocks today', async () 
   assert.equal(fsDocs.users.uidA.scanDay, istDay());
 });
 
-test('analyze: a Pro user is never blocked and reports no limit', async () => {
-  fsDocs.users = { uidA: { subscribed: true, scanCount: 99, scanDay: istDay() } };
+test('analyze: Pro accounts are limited to ten scans', async () => {
+  fsDocs.users = { uidA: { subscribed: true, scanCount: 10, scanDay: istDay() } };
   const res = makeRes();
   await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.subscribed, true);
-  assert.equal(res.body.scans_limit, null, 'Pro means unlimited');
-  assert.equal(res.body.scans_remaining, null);
-  assert.equal(fsDocs.users.uidA.scanCount, 99, 'Pro scans are not counted against the free cap');
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.body.scans_limit, 10);
 });
 
-test('analyze: the owner/admin account is exempt from the limit', async () => {
-  const adminToken = {
-    uid: 'uidAdmin',
-    email: 'owner@example.com',
-    email_verified: true,
-    admin: true, // custom claim, set with the Admin SDK
-  };
-  tokenClaims['token-admin'] = adminToken;
+test('analyze: admin claim grants Pro access with the daily limit', async () => {
+  tokenClaims['token-admin'] = { uid: 'uidAdmin', email: 'owner@example.com', email_verified: true, admin: true };
   try {
     const res = makeRes();
     await callRoute('post', '/analyze', makeReq({}, 'token-admin'), res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.subscribed, true);
-    assert.equal(res.body.scans_limit, null);
-  } finally {
-    delete tokenClaims['token-admin'];
-  }
+    assert.equal(res.body.scans_limit, 10);
+  } finally { delete tokenClaims['token-admin']; }
 });
 
 // An email address is not a credential. Even a VERIFIED address must grant
@@ -519,15 +509,15 @@ test('analyze: a verified admin email without the claim gets no Pro override', a
   try {
     const res = makeRes();
     await callRoute('post', '/analyze', makeReq({}, 'token-fake-admin'), res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(res.body.subscribed, false, 'no claim means no Pro, whatever the email');
-    assert.equal(res.body.scans_limit, 3, 'a free user still has the normal limit');
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.body.error, 'pro_required');
   } finally {
     delete tokenClaims['token-fake-admin'];
   }
 });
 
 test('analyze: scans are counted per user, not per device or body', async () => {
+  grantPro();
   const first = makeRes();
   // A body phone is a claim, not an identity — it must not split the counter.
   await callRoute('post', '/analyze', makeReq({ body: { phone: 'b@example.com' } }, 'token-a'), first);
@@ -553,6 +543,7 @@ function geminiSays(payload) {
 }
 
 test('analyze: a low-confidence result refunds the scan and reports it as free', async () => {
+  grantPro();
   geminiSays({
     description: 'unclear photo',
     confidence: 0.2,
@@ -569,8 +560,8 @@ test('analyze: a low-confidence result refunds the scan and reports it as free',
     await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.scans_used, 0, 'a low-confidence scan is not charged');
-    assert.equal(res.body.scans_limit, 3);
-    assert.equal(res.body.scans_remaining, 3, 'the allowance is unchanged');
+    assert.equal(res.body.scans_limit, 10);
+    assert.equal(res.body.scans_remaining, 10, 'the allowance is unchanged');
     assert.equal(fsDocs.users.uidA.scanCount, 0, 'the reservation was handed back');
   } finally {
     global.fetch = confidentGeminiFetch;
@@ -578,6 +569,7 @@ test('analyze: a low-confidence result refunds the scan and reports it as free',
 });
 
 test('analyze: an "Unknown" dish also refunds the scan (confidence high)', async () => {
+  grantPro();
   geminiSays({
     description: 'unclear photo',
     confidence: 0.9,
@@ -594,7 +586,7 @@ test('analyze: an "Unknown" dish also refunds the scan (confidence high)', async
     await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.scans_used, 0, '"Unknown" is not a real identification');
-    assert.equal(res.body.scans_remaining, 3);
+    assert.equal(res.body.scans_remaining, 10);
     assert.equal(fsDocs.users.uidA.scanCount, 0);
   } finally {
     global.fetch = confidentGeminiFetch;
@@ -602,11 +594,12 @@ test('analyze: an "Unknown" dish also refunds the scan (confidence high)', async
 });
 
 test('analyze: a real identification is still charged (the refund is not a free pass)', async () => {
+  grantPro();
   const res = makeRes();
   await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.scans_used, 1, 'a confident result still spends a scan');
-  assert.equal(res.body.scans_remaining, 2);
+  assert.equal(res.body.scans_remaining, 9);
   assert.equal(fsDocs.users.uidA.scanCount, 1);
 });
 

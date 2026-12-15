@@ -71,6 +71,7 @@ const firestoreStub = {
       // returning an empty result that would hide a broken purge.
       where: (field, op, value) => ({
         get: async () => {
+          if (name !== 'deletedAccounts') return { docs: [], size: 0, empty: true };
           if (field !== 'deleted_at' || op !== '<') {
             throw new Error('unexpected where: ' + field + ' ' + op);
           }
@@ -82,6 +83,8 @@ const firestoreStub = {
         },
       }),
     }),
+    recursiveDelete: async (ref) => { if (fsDocs[ref.collection]) delete fsDocs[ref.collection][ref.id]; },
+    collectionGroup: () => ({ where: () => ({ get: async () => ({ docs: [] }) }) }),
     batch: () => {
       const deletes = [];
       const writes = [];
@@ -656,7 +659,7 @@ test('a failing purge is logged, and the deletion still succeeds', async () => {
     const db = original();
     return {
       ...db,
-      collection: (name) => ({
+      collection: (name) => name !== 'deletedAccounts' ? db.collection(name) : ({
         ...db.collection(name),
         where: () => {
           throw new Error('firestore unavailable');

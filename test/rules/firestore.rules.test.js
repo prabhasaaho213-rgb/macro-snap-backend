@@ -346,3 +346,23 @@ test('water-history archives are owner-only and capped at one year per doc', asy
     })
   );
 });
+
+// Play entitlements are server-owned and expire at the recorded time.
+test('only a current Play entitlement permits more than three habits', async () => {
+  const ref = asUser('play-user').doc('habitData/play-user');
+  const data = { habits: [1, 2, 3, 4].map((id) => ({ id: String(id) })), waterLog: {}, waterGoal: 8 };
+  await seed((db) => db.doc('users/play-user').set({ play_pro_until_at: new Date(Date.now() - 60000) }));
+  await assertFails(ref.set(data));
+  await seed((db) => db.doc('users/play-user').set({ play_pro_until_at: new Date(Date.now() + 600000) }));
+  await assertSucceeds(ref.set(data));
+  await assertFails(asUser('play-user').doc('users/play-user').update({ play_pro_until_at: new Date(Date.now() + 9999999) }));
+});
+
+test('billing tokens and submitted products are inaccessible to clients', async () => {
+  const db = asUser('uid-a');
+  for (const collection of ['playPurchaseTokens', 'playSubscriptions', 'playAccountIds', 'foodSubmissions', 'textLogUsage']) {
+    const ref = db.doc(collection + '/uid-a');
+    await assertFails(ref.get());
+    await assertFails(ref.set({ uid: 'uid-a' }));
+  }
+});

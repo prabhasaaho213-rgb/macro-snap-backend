@@ -1,3 +1,4 @@
+const { usageSummary, reserveDailyAi } = require('./ai_usage');
 require('dotenv').config();
 const express = require('express');
 const helmet = require('helmet');
@@ -7,8 +8,12 @@ const { Pool } = require('pg');
 const firestore = require('./firestore');
 const { requireAuth, identityOf } = require('./auth');
 const { registerAdminDashboard } = require('./admin_dashboard');
-const { scanRequest, parseScanResponse, dietPlanPrompt, CHAT_SYSTEM_PROMPT, guruContextBlock } = require('./gemini_prompts');
+const { scanRequest, parseScanCorrection, verifyScanCorrection, parseScanResponse, dietPlanPrompt, CHAT_SYSTEM_PROMPT, guruContextBlock } = require('./gemini_prompts');
 const { registerPaymentRoutes } = require('./payment_routes');
+const { createPlayBilling } = require('./play_billing');
+const { registerFoodCatalog } = require('./food_catalog');
+const { registerTextLog } = require('./text_log');
+const playBilling = createPlayBilling(firestore);
 const lb = require('./leaderboard');
 
 const Razorpay = require('razorpay');
@@ -16,11 +21,11 @@ const crypto = require('crypto');
 
 const app = express();
 
-// ─── Security headers ─────────────────────────────────────────────────
+// â”€â”€â”€ Security headers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // helmet owns the baseline now: it sets the same headers this file used to
 // hand-roll (nosniff, DENY framing, no-referrer, HSTS, a permissions policy)
 // plus the cross-origin isolation headers that list was missing, and it removes
-// X-Powered-By. Nothing here governs CORS — the origin allowlist below does —
+// X-Powered-By. Nothing here governs CORS â€” the origin allowlist below does â€”
 // and none of it can break a JSON client.
 app.use(
   helmet({
@@ -36,7 +41,7 @@ app.use(
 );
 
 // Uploads are buffered in MEMORY, so an unbounded body is an unbounded RAM
-// allocation per request — one oversized file could take the process down.
+// allocation per request â€” one oversized file could take the process down.
 // Cap it well above anything the app actually sends (the client compresses to
 // a ~1024px JPEG) and let multer reject anything bigger with LIMIT_FILE_SIZE,
 // which the error handler below turns into a clean 413.
@@ -53,7 +58,7 @@ const upload = multer({
 // posts the user's whole history on a first login: ~200 bytes per meal means a
 // few hundred meals is already past it, and the client would get a 413 that
 // looks like a server fault. 1 MB is far above any legitimate batch and still
-// bounds the parse. (Images never come through here — they are multipart.)
+// bounds the parse. (Images never come through here â€” they are multipart.)
 app.use(
   express.json({
     limit: '1mb',
@@ -63,7 +68,7 @@ app.use(
   })
 );
 
-// ─── CORS: allowlist, not `*` ──────────────────────────────────────────
+// â”€â”€â”€ CORS: allowlist, not `*` â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // The Flutter app is not a browser and sends no Origin header, so it needs no
 // CORS at all. Only the web build (and the marketing/docs pages) do, and
 // `Access-Control-Allow-Origin: *` on an API that authenticates with a Bearer
@@ -119,13 +124,13 @@ async function dbq(sql, params) {
     return await pool.query(sql, params);
   } catch (e) {
     console.error('DB query failed (continuing without Postgres):', e.message);
-    // _failed lets callers distinguish "query errored" from "clean miss" —
+    // _failed lets callers distinguish "query errored" from "clean miss" â€”
     // security checks (the deletion tombstone) must fail closed on errors.
     return { rows: [], _failed: true };
   }
 }
 
-// Gemini model — the 2.5 generation is retired for new API keys (2026), so
+// Gemini model â€” the 2.5 generation is retired for new API keys (2026), so
 // the default is a current vision-capable lite model. Override via GEMINI_MODEL.
 //
 // Verify what YOUR key can actually use with the Models API (the listing lives
@@ -141,7 +146,7 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 // served on every version: the Models API itself is documented under v1beta,
 // while v1 is the long-stable surface. If a key reports the model as not found
 // on v1, switch to v1beta (or another model) with an env var rather than a
-// code change — no redeploy of logic, just a variable.
+// code change â€” no redeploy of logic, just a variable.
 const GEMINI_API_VERSION = process.env.GEMINI_API_VERSION || 'v1';
 
 // One call site for Gemini's generateContent, so the API key lives in exactly
@@ -150,14 +155,14 @@ const GEMINI_API_VERSION = process.env.GEMINI_API_VERSION || 'v1';
 // that echoes the URL. (Authorization: Bearer is for OAuth access tokens, not
 // for API keys, so it is deliberately not used here.)
 // Every Gemini call is bounded. Without a timeout a hung upstream connection
-// held the request open until the platform killed the function — and on a
+// held the request open until the platform killed the function â€” and on a
 // serverless host that kill also took the scan refund with it, so the user
 // paid an allowance for a photo that was never analysed. 25 s leaves room for
 // a large image plus the model's thinking, and short of Vercel's 60 s cap.
 const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS) || 25000;
 
-async function geminiGenerate(body) {
-  return fetch(
+async function geminiGenerate(body, operation = 'other') {
+  const response = await fetch(
     `https://generativelanguage.googleapis.com/${GEMINI_API_VERSION}/models/${GEMINI_MODEL}:generateContent`,
     {
       method: 'POST',
@@ -171,9 +176,19 @@ async function geminiGenerate(body) {
       signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
     }
   );
+  if (response.ok && typeof response.clone === 'function') {
+    try {
+      const payload = await response.clone().json();
+      const summary = usageSummary(payload.usageMetadata, operation);
+      if (summary) console.info(JSON.stringify(summary));
+    } catch (_) {
+      // Metrics must never prevent a valid response from reaching the user.
+    }
+  }
+  return response;
 }
 
-// ─── Shared per-user rate limiting ───────────────────────────────────────
+// â”€â”€â”€ Shared per-user rate limiting â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Gemini spending must be capped across serverless instances, so counters
 // live in Firestore and are incremented atomically. If the shared store is
 // unavailable, these expensive routes fail closed instead of falling back to
@@ -182,6 +197,11 @@ const RATE_WINDOWS = {
   // route            per-minute cap
   '/chat': 30,
   '/analyze': 20,
+  '/scan/consume': 30,
+  '/analyze/text': 10,
+  '/food/barcode': 30,
+  '/food/submissions': 10,
+  '/payment/google-play/verify': 10,
   '/generate-diet-plan': 6,
   // Referral codes are 6 characters from a 32-symbol alphabet. Nothing stopped
   // a signed-in script from trying thousands a minute until one hit, and each
@@ -266,7 +286,7 @@ async function sharedRateLimitFor(bucketKey, limit) {
 // Firestore hiccup into a 503 on every limited route, so the API went down
 // whenever its rate-limit store did. A local counter still stops a runaway
 // client on this instance; it is per instance, so the cap is weaker while the
-// shared store is unavailable — an acceptable trade for availability.
+// shared store is unavailable â€” an acceptable trade for availability.
 const memoryLimits = new Map();
 function memoryRateLimitFor(bucketKey, limit) {
   const now = Date.now();
@@ -282,6 +302,10 @@ function memoryRateLimitFor(bucketKey, limit) {
 }
 
 // Express guard for one of the RATE_WINDOWS routes. 429 with Retry-After.
+const SHARED_LIMIT_REQUIRED = new Set([
+  '/chat', '/analyze', '/analyze/text', '/generate-diet-plan', '/scan/consume',
+]);
+
 function rateLimit(route) {
   const limit = RATE_WINDOWS[route];
   return async (req, res, next) => {
@@ -291,8 +315,10 @@ function rateLimit(route) {
     try {
       retryAfterMs = await sharedRateLimitFor(key + ':' + route, limit);
     } catch (e) {
-      // Fail OPEN to the local counter: a store outage must not take every
-      // limited route offline.
+      if (SHARED_LIMIT_REQUIRED.has(route)) {
+        return res.status(503).json({ error: 'temporarily_unavailable' });
+      }
+      // Non-AI routes retain their local availability fallback.
       console.warn('Shared rate-limit check failed, using local counter:', e.message);
       retryAfterMs = memoryRateLimitFor(key + ':' + route, limit);
     }
@@ -306,7 +332,7 @@ function rateLimit(route) {
   };
 }
 
-// ─── Safe error replies ──────────────────────────────────────────────────
+// â”€â”€â”€ Safe error replies â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // A raw e.message can leak internals: Gemini's own error text, a Postgres
 // column name, a filesystem path. Known, deliberate messages (thrown as
 // SafeError) reach the user; everything else becomes a generic apology and
@@ -339,8 +365,8 @@ const razorpay =
 
 app.get('/', (req, res) => res.send('OK'));
 
-// Liveness probe. Deliberately says nothing sensitive — no keys, no counts of
-// users, no configuration values — just whether the process is up, whether the
+// Liveness probe. Deliberately says nothing sensitive â€” no keys, no counts of
+// users, no configuration values â€” just whether the process is up, whether the
 // Firestore Admin SDK initialised, and for how long. Vercel and uptime checks
 // need this; a 404 here made a healthy deployment look down.
 const BOOTED_AT = Date.now();
@@ -354,7 +380,7 @@ app.get('/health', (req, res) => {
 });
 
 // A malformed JSON body is a CLIENT BUG, not a success. This used to answer
-// 200 {ok:true}, which quietly hid broken requests — worst on /payment/verify,
+// 200 {ok:true}, which quietly hid broken requests â€” worst on /payment/verify,
 // where an "ok" response reads like a verified payment. It is a 400 now.
 //
 // Registered as error middleware, so Express routes everything that calls
@@ -374,7 +400,7 @@ app.use((err, req, res, next) => {
 
 async function initDB(retries = 5) {
   if (!dbAvailable) {
-    console.log('DATABASE_URL not set — running without Postgres (Firestore only)');
+    console.log('DATABASE_URL not set â€” running without Postgres (Firestore only)');
     return;
   }
   for (let i = 0; i < retries; i++) {
@@ -423,7 +449,7 @@ async function initDB(retries = 5) {
         try { await client.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS scan_count INTEGER DEFAULT 0"); } catch (_) {}
         try { await client.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS scan_month INTEGER DEFAULT 0"); } catch (_) {}
         // The free-scan counter is per IST DAY now (YYYY-MM-DD), not per
-        // calendar month — see istDayKey().
+        // calendar month â€” see istDayKey().
         try { await client.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS scan_day TEXT"); } catch (_) {}
         try { await client.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code TEXT"); } catch (_) {}
         try { await client.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by TEXT"); } catch (_) {}
@@ -436,11 +462,11 @@ async function initDB(retries = 5) {
         // pro_until: a 30-day Pro window (referral reward). A paid subscription
         // sets `subscribed`; a referral only ever sets a date.
         try { await client.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_until TIMESTAMPTZ"); } catch (_) {}
-        // intro_used: this account has already collected the ₹1 first month;
-        // every later subscription bills ₹49 from day one.
+        // intro_used: this account has already collected the â‚¹1 first month;
+        // every later subscription bills â‚¹49 from day one.
         try { await client.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS intro_used BOOLEAN DEFAULT false"); } catch (_) {}
         // FREE TRIALS ARE GONE: erase every leftover trial marker so no code
-        // path — old or new — can ever reinterpret one as an entitlement.
+        // path â€” old or new â€” can ever reinterpret one as an entitlement.
         try { await client.query("UPDATE users SET trial_started_at = NULL WHERE trial_started_at IS NOT NULL"); } catch (_) {}
         try { await client.query("CREATE UNIQUE INDEX IF NOT EXISTS idx_referral_code ON users (referral_code)"); } catch (_) {}
         await client.query(`
@@ -489,10 +515,26 @@ async function prepareImage(buffer, mimetype) {
 
 // Free AI scans per IST day, per verified user. THE SERVER IS THE AUTHORITY:
 // the app's counter is only a display estimate (lib/services/scan_gate.dart).
-const SCAN_LIMIT_FREE = 3;
+const SCAN_LIMIT_DAILY = 10;
+const CHAT_DAILY_LIMIT = 30;
+const DIET_DAILY_LIMIT = 3;
+async function reserveFeature(req, res, kind, limit) {
+  const result = await reserveDailyAi({
+    firestore, uid: identityOf(req).uid, day: istDayKey(), kind, limit,
+  });
+  if (result.unavailable) {
+    res.status(503).json({ error: 'temporarily_unavailable' });
+    return false;
+  }
+  if (!result.ok) {
+    res.status(429).json({ error: 'daily_limit_reached' });
+    return false;
+  }
+  return true;
+}
 
 // Asia/Kolkata is UTC+5:30 year-round (no DST), so IST is just a fixed
-// offset. Everything about the daily reset is derived from it — a UTC reset
+// offset. Everything about the daily reset is derived from it â€” a UTC reset
 // would hand Indian users a fresh allowance at 5:30 AM instead of midnight.
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 
@@ -508,7 +550,7 @@ function istDayEndsAt(now = Date.now()) {
   return new Date(start + 24 * 60 * 60 * 1000).toISOString();
 }
 
-// The owner/admin account is always Pro — exempt from the free scan limit.
+// The owner/admin account is always Pro â€” exempt from the free scan limit.
 //
 // The privilege is a Firebase CUSTOM CLAIM (`admin: true`), minted with the
 // Admin SDK right here by ensureAdminClaim() and mirrored by `hasPro()` in
@@ -522,7 +564,7 @@ function isAdminUser(identity) {
 
 // Grants the `admin` claim to the owner account(s) at boot.
 //
-// Set ADMIN_EMAIL (comma-separated) in the environment — this is the ONE place
+// Set ADMIN_EMAIL (comma-separated) in the environment â€” this is the ONE place
 // the owner's address lives, it never ships in the app, and removing it from
 // the env revokes nothing by itself: run `ensureAdminClaim` with the claim set
 // to false, or clear custom claims, to revoke. No-op when Firebase Admin is not
@@ -535,7 +577,7 @@ async function ensureAdminClaim() {
   if (!emails.length) return;
   const admin = firestore.getAdmin ? firestore.getAdmin() : null;
   if (!admin) {
-    console.warn('ADMIN_EMAIL is set but Firebase Admin is unavailable — admin claim not applied');
+    console.warn('ADMIN_EMAIL is set but Firebase Admin is unavailable â€” admin claim not applied');
     return;
   }
   for (const email of emails) {
@@ -552,7 +594,7 @@ async function ensureAdminClaim() {
   }
 }
 
-// ── Run the admin-claim sync on the FIRST REQUEST ────────────────────────
+// â”€â”€ Run the admin-claim sync on the FIRST REQUEST â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // ensureAdminClaim() used to run only inside `if (require.main === module)`,
 // which is the `node server.js` path (local / Railway). Vercel IMPORTS this
 // module as its handler and never executes that block, so on Vercel the
@@ -575,37 +617,37 @@ app.use((req, res, next) => {
   next();
 });
 
-// ── Pricing: first month free ──────────────────────────────────────────
-// The old 30-day free trial is GONE — for new and existing users alike (the
+// â”€â”€ Pricing: first month free â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// The old 30-day free trial is GONE â€” for new and existing users alike (the
 // owner/admin account keeps its permanent claim-based Pro). Pro now starts
 // with a Razorpay subscription. The payment module owns price and timing.
 
-// ── Intro offer eligibility: ₹1 once per ACCOUNT, not once per signup ───
+// â”€â”€ Intro offer eligibility: â‚¹1 once per ACCOUNT, not once per signup â”€â”€â”€
 // Every subscription app that runs an intro price enforces it against a
 // durable record of the person, not their current state: Spotify excludes
 // anyone who ever subscribed, YouTube re-qualifies only after 6 months,
 // Apple allows one intro offer per subscription group. Razorpay offers no
-// such check — nothing stops the same customer creating a new subscription
-// — so the ledger lives here.
+// such check â€” nothing stops the same customer creating a new subscription
+// â€” so the ledger lives here.
 //
-// An account has "used" the ₹1 month when EITHER:
+// An account has "used" the â‚¹1 month when EITHER:
 //   * intro_used was recorded on a previous successful charge, or
 //   * any payment record exists for the identifier (accounts that paid
-//     before this flag existed — the flag is only written from this release
-//     on, and a legacy payer must not be handed ₹1 again), or
-//   * a deletion tombstone exists for it — the payment records are wiped by
+//     before this flag existed â€” the flag is only written from this release
+//     on, and a legacy payer must not be handed â‚¹1 again), or
+//   * a deletion tombstone exists for it â€” the payment records are wiped by
 //     /account/delete, so for a deleted account this is the only evidence.
 //
 // Fail-open: when the stores cannot be read, the intro price is offered
-// rather than withheld — wrongly charging a first-timer ₹49 at checkout
-// (after the app already showed them ₹1) is the worse mismatch, and the
-// abuse costs at most one ₹1 month per incident.
+// rather than withheld â€” wrongly charging a first-timer â‚¹49 at checkout
+// (after the app already showed them â‚¹1) is the worse mismatch, and the
+// abuse costs at most one â‚¹1 month per incident.
 
-// ── Deletion tombstone: a fingerprint, never an address ─────────────
-// The tombstone has exactly one purpose (see /account/delete): stop the ₹1
+// â”€â”€ Deletion tombstone: a fingerprint, never an address â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// The tombstone has exactly one purpose (see /account/delete): stop the â‚¹1
 // first month being collected twice by deleting and re-registering. Keeping an
 // email address for that is both unnecessary and the most sensitive thing in
-// the database — an identifier retained with no expiry is precisely what an
+// the database â€” an identifier retained with no expiry is precisely what an
 // erasure request targets.
 //
 // It was also never read by any code path, so the record enforced nothing while
@@ -617,8 +659,8 @@ app.use((req, res, next) => {
 const TOMBSTONE_RETENTION_MONTHS = 24;
 
 // A DEDICATED key, never the Razorpay secret. Reusing that one would silently
-// re-key every fingerprint the day the payment keys rotate — and every deleted
-// account would then be offered ₹1 again, because their tombstone no longer
+// re-key every fingerprint the day the payment keys rotate â€” and every deleted
+// account would then be offered â‚¹1 again, because their tombstone no longer
 // matches. The fallback chain also used to include a constant in this file,
 // which made "cannot be reversed without our key" false: anyone with the source
 // could hash a guessed address and check the table for a match.
@@ -635,7 +677,7 @@ if (!TOMBSTONE_SECRET && IS_PRODUCTION_ENV) {
     'TOMBSTONE_SECRET is required in production. Generate one with ' +
       '`openssl rand -hex 32` and set it as an environment variable; it keys ' +
       'the deletion-tombstone fingerprints and must stay stable (changing it ' +
-      'lets every deleted account claim the ₹1 month again).'
+      'lets every deleted account claim the â‚¹1 month again).'
   );
 }
 
@@ -644,12 +686,12 @@ if (!TOMBSTONE_SECRET && IS_PRODUCTION_ENV) {
 const TOMBSTONE_KEY = TOMBSTONE_SECRET || 'insecure-development-key';
 if (!TOMBSTONE_SECRET) {
   console.warn(
-    'TOMBSTONE_SECRET not set — using an insecure development key. ' +
+    'TOMBSTONE_SECRET not set â€” using an insecure development key. ' +
       'Fingerprints created here will not match production.'
   );
 }
 
-// ── Key canary ─────────────────────────────────────────────────────
+// â”€â”€ Key canary â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // A migration run with the wrong TOMBSTONE_SECRET writes fingerprints the
 // server will never match, and that mistake is invisible from the data: in the
 // normal case no legacy record's fingerprint already exists (the delete handler
@@ -657,7 +699,7 @@ if (!TOMBSTONE_SECRET) {
 // looks exactly like a wrong one.
 //
 // So the server publishes a value only the right key can produce, and the
-// migration compares. The constant is not a secret — the HMAC is.
+// migration compares. The constant is not a secret â€” the HMAC is.
 const TOMBSTONE_CANARY_CONSTANT = 'macrosnap-tombstone-key-check-v1';
 const TOMBSTONE_CANARY_COLLECTION = 'meta';
 const TOMBSTONE_CANARY_DOC = 'tombstone_key_check';
@@ -674,7 +716,7 @@ function tombstoneCanary() {
 /// the server depends on it.
 ///
 /// It only ever writes when the document is ABSENT. A stored value that does
-/// not match is a key change — deliberate or not — and overwriting it would
+/// not match is a key change â€” deliberate or not â€” and overwriting it would
 /// make the canary vouch for whatever key this instance holds, which is the one
 /// thing it exists to prevent. So a mismatch is reported loudly and the document
 /// is left alone; rotating the key means deleting the document on purpose,
@@ -683,7 +725,7 @@ async function ensureTombstoneCanary() {
   // Only a real key may vouch for itself. A preview deployment or a laptop run
   // that shares production credentials has no TOMBSTONE_SECRET and falls back
   // to the development key; if it published first, production would then see a
-  // mismatch and (correctly) refuse to overwrite it — leaving a document that
+  // mismatch and (correctly) refuse to overwrite it â€” leaving a document that
   // vouches for the wrong key and a migration nothing can verify. So without a
   // real key the canary is not touched at all.
   if (!TOMBSTONE_SECRET) {
@@ -736,7 +778,7 @@ async function ensureTombstoneCanary() {
 
 // The canary is written during the first request, not at module load. A
 // serverless instance is frozen as soon as it answers, and an un-awaited write
-// started at import time is exactly the work that gets dropped — the earlier
+// started at import time is exactly the work that gets dropped â€” the earlier
 // version logged nothing either way, which is the worst of both. It is awaited
 // once per instance with a short cap, so a slow Firestore costs one request a
 // few hundred milliseconds rather than delaying every request.
@@ -764,7 +806,7 @@ function tombstoneFingerprint(identifier) {
     .digest('hex');
 }
 
-// How long a fingerprint still counts against the ₹1 offer. The purge only runs
+// How long a fingerprint still counts against the â‚¹1 offer. The purge only runs
 // when an account is deleted, so a document can outlive its own window by
 // weeks; this is what makes the policy's "24 months" describe behaviour rather
 // than a cleanup schedule. A missing or unparseable date counts as NOT expired:
@@ -782,7 +824,7 @@ function tombstoneExpired(deletedAt) {
 async function introUsedFor({ uid, identifier }) {
   // Checked first, and deliberately: every other record of a payment is wiped
   // by /account/delete, so for a deleted account this is the only thing that
-  // still remembers the ₹1 was taken.
+  // still remembers the â‚¹1 was taken.
   if (identifier) {
     const fp = tombstoneFingerprint(identifier);
     if (firestore.isEnabled()) {
@@ -839,7 +881,7 @@ async function introUsedFor({ uid, identifier }) {
 }
 
 // A referral grants a 30-DAY Pro WINDOW (`pro_until`), not a permanent
-// `subscribed` flag — an expired referral therefore drops the user back to
+// `subscribed` flag â€” an expired referral therefore drops the user back to
 // free instead of giving away Pro forever. True for a parseable future date.
 function proUntilActive(iso) {
   if (!iso) return false;
@@ -847,11 +889,11 @@ function proUntilActive(iso) {
   return Number.isFinite(t) && t > Date.now();
 }
 
-// ─── Free-scan entitlements — the SERVER is the authority ─────────────────
+// â”€â”€â”€ Free-scan entitlements â€” the SERVER is the authority â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
 // Reads this user's subscription/trial state and their daily scan counter in
 // ONE place, so /analyze, GET /me/entitlements and the 403 response can never
-// disagree. Identity comes from the verified token (see auth.js) — never from
+// disagree. Identity comes from the verified token (see auth.js) â€” never from
 // anything the client typed.
 //
 // The counter resets at IST midnight: a value stored for a previous IST day
@@ -859,7 +901,7 @@ function proUntilActive(iso) {
 async function entitlementsFor({ uid, identifier, emailVerified, isAdmin }) {
   const day = istDayKey();
   const resetAt = istDayEndsAt();
-  // The owner/admin account is always Pro — exempt from the free limit.
+  // The owner/admin account is always Pro â€” exempt from the free limit.
   // The paid flag comes from the Razorpay webhook/verify (subscribed:true).
   // The old 30-day trial no longer applies to anyone: trial_started_at may
   // still exist on old docs and is ignored everywhere now.
@@ -899,23 +941,27 @@ async function entitlementsFor({ uid, identifier, emailVerified, isAdmin }) {
     }
   }
 
+  if (!subscribed && uid) {
+    const play = await playBilling.status(uid);
+    if (play?.active) subscribed = true;
+  }
   const used = storedDay === day ? count : 0;
   return {
     subscribed,
     scans_used: used,
     // null = no limit (Pro/admin). The app shows "Unlimited" then.
-    scans_limit: subscribed ? null : SCAN_LIMIT_FREE,
-    scans_remaining: subscribed ? null : Math.max(0, SCAN_LIMIT_FREE - used),
+    scans_limit: subscribed ? SCAN_LIMIT_DAILY : 0,
+    scans_remaining: subscribed ? Math.max(0, SCAN_LIMIT_DAILY - used) : 0,
     scan_day: day,
     reset_at: resetAt,
   };
 }
 
-// ── Atomic scan reservation ────────────────────────────────────────────────
+// â”€â”€ Atomic scan reservation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
 // The old flow checked the count up front and only incremented AFTER Gemini
 // answered. Two requests in flight at the same moment both read "2 of 3
-// used", both passed the check, and both got a scan — so parallel requests
+// used", both passed the check, and both got a scan â€” so parallel requests
 // walked straight past the free limit. The increment was also a plain
 // read-then-write, which loses updates under concurrency.
 //
@@ -928,7 +974,7 @@ async function entitlementsFor({ uid, identifier, emailVerified, isAdmin }) {
 // Postgres does the same check-and-increment in a single conditional
 // statement, which is atomic by construction.
 
-// Reserves one free scan for today. Returns { ok, used } — used is the count
+// Reserves one free scan for today. Returns { ok, used } â€” used is the count
 // AFTER the reservation, or the unchanged count when ok is false.
 async function reserveScan({ uid, identifier, day }) {
   if (uid && firestore.isEnabled()) {
@@ -939,18 +985,18 @@ async function reserveScan({ uid, identifier, day }) {
         const doc = await tx.get(ref);
         const d = (doc.exists ? doc.data() : {}) || {};
         const used = d.scanDay === day ? (Number(d.scanCount) || 0) : 0;
-        if (used >= SCAN_LIMIT_FREE) return { ok: false, used };
+        if (used >= SCAN_LIMIT_DAILY) return { ok: false, used };
         tx.set(ref, { scanCount: used + 1, scanDay: day }, { merge: true });
         return { ok: true, used: used + 1 };
       });
     } catch (_) {
-      // Unreachable / no transaction support — fail closed: no scan granted.
+      // Unreachable / no transaction support â€” fail closed: no scan granted.
       return { ok: false, used: null };
     }
   }
   if (dbAvailable && identifier) {
     // One statement: insert-or-conditionally-increment. The WHERE on the
-    // DO UPDATE clause is what makes the limit check atomic — when it fails,
+    // DO UPDATE clause is what makes the limit check atomic â€” when it fails,
     // no row comes back and the caller treats it as "limit reached".
     const r = await dbq(
       `INSERT INTO users (phone, scan_day, scan_count) VALUES ($1, $2, 1)
@@ -961,25 +1007,24 @@ async function reserveScan({ uid, identifier, day }) {
        WHERE users.scan_day IS DISTINCT FROM EXCLUDED.scan_day
           OR COALESCE(users.scan_count, 0) < $3
        RETURNING scan_count`,
-      [identifier, day, SCAN_LIMIT_FREE]
+      [identifier, day, SCAN_LIMIT_DAILY]
     );
     if (r._failed) return { ok: false, used: null };
     if (r.rows && r.rows[0]) return { ok: true, used: r.rows[0].scan_count };
     return { ok: false, used: null }; // limit genuinely reached
   }
-  // No counter store at all — allow the scan but count nothing (legacy
-  // DB-less deployments keep working exactly as before).
-  return { ok: true, used: null };
+  // Never grant an unmetered scan when the counter store is unavailable.
+  return { ok: false, used: null, unavailable: true };
 }
 
-// ─── Server-side scan records ─────────────────────────────────────────────
+// â”€â”€â”€ Server-side scan records â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // One document per account: `days: { 'YYYY-MM-DD': count }`, written ONLY here,
 // after a scan returned a confident food identification. This is the evidence
 // the leaderboard pays meal points against, because a `meals` document is
 // writable by the app: a modified client could file three "meals" a day
 // without photographing anything and collect the full nutrition bucket.
 //
-// Pruned to the last 60 days, the same window as the step log — it is score
+// Pruned to the last 60 days, the same window as the step log â€” it is score
 // evidence, not history.
 const SCAN_LOG = 'scanLog';
 const SCAN_LOG_DAYS = 60;
@@ -1067,13 +1112,13 @@ async function releaseScan({ uid, identifier, day }) {
   }
 }
 
-// ─── Unidentified-scan refund budget ──────────────────────────────────
+// â”€â”€â”€ Unidentified-scan refund budget â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // A low-confidence or "Unknown" scan is refunded below, which is right for the
-// user and free for them — and that is the problem. A stream of photos that
+// user and free for them â€” and that is the problem. A stream of photos that
 // are not food keeps being refunded, so ONE account can drive unlimited Gemini
 // spend at our cost, bounded only by 20 requests a minute. Each account gets
 // REFUND_CAP_PER_DAY refunds a day; past that an unidentified photo simply
-// counts as a scan, so the worst case is REFUND_CAP + SCAN_LIMIT_FREE model
+// counts as a scan, so the worst case is REFUND_CAP + SCAN_LIMIT_DAILY model
 // calls per account per day.
 const REFUND_CAP_PER_DAY = 15;
 
@@ -1101,18 +1146,18 @@ async function takeRefundBudget({ uid, day }) {
 }
 
 // Meal weight in grams, or 0 when the AI did not send a usable number.
-// Clamped to the same 5–5000 g range the card can render.
+// Clamped to the same 5â€“5000 g range the card can render.
 function clampGrams(value) {
   // numOr, not Number: the model writes "150 g" as often as 150, and Number
-  // turned every one of those into 0 — which silently fell back to the whole
+  // turned every one of those into 0 â€” which silently fell back to the whole
   // dish's weight for that component.
   const n = numOr(value, 0);
   if (n <= 0) return 0;
   return Math.min(5000, Math.round(n));
 }
 
-// ─── AI output is untrusted input ──────────────────────────────────────
-// The model is asked for numbers, and it usually sends numbers — but it also
+// â”€â”€â”€ AI output is untrusted input â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// The model is asked for numbers, and it usually sends numbers â€” but it also
 // sends "250 kcal", "~12", null, or an object, depending on the day. The app
 // casts these with `as num`, so ONE bad value used to throw a TypeError while
 // building the result card, stranding the user on a blank screen after a scan
@@ -1153,7 +1198,7 @@ function dishGramsFrom(d, ingredients) {
   return sum > 0 ? Math.min(5000, Math.round(sum)) : 0;
 }
 
-// Total edible weight of EVERYTHING visible — the app opens its serving here.
+// Total edible weight of EVERYTHING visible â€” the app opens its serving here.
 // Trust the model's total when it sent one; otherwise the sum of the per-dish
 // weights (already clamped). 0 means "unknown": the caller keeps the
 // historical 100 g baseline so old prompts behave exactly as before.
@@ -1202,54 +1247,52 @@ function normalizeIngredients(list) {
     }));
 }
 
+app.post('/scan/consume', requireAuth, rateLimit('/scan/consume'), async (req, res) => {
+  try {
+    if (req.body?.kind !== 'barcode') return res.status(400).json({ error: 'Invalid scan type' });
+    const id = identityOf(req);
+    const ent = await entitlementsFor(id);
+    if (!ent.subscribed) return res.status(403).json({ error: 'pro_required' });
+    const reservation = await reserveScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
+    if (reservation.unavailable) return res.status(503).json({ error: 'temporarily_unavailable' });
+    if (!reservation.ok) return res.status(403).json({ error: 'scan_limit_reached', ...ent,
+      scans_used: reservation.used ?? SCAN_LIMIT_DAILY, scans_remaining: 0 });
+    return res.json({ ...ent, scans_used: reservation.used, scans_remaining: SCAN_LIMIT_DAILY - reservation.used });
+  } catch (e) { return sendFailure(req, res, e); }
+});
+
 app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No image uploaded' });
+    let correction;
+    try {
+      correction = parseScanCorrection(req.body?.item_name_correction, MAX_DISHES);
+    } catch (_) {
+      return res.status(400).json({ error: 'Invalid item correction' });
+    }
 
-    // Identity comes from the VERIFIED TOKEN (auth.js) — the name is not
+    // Identity comes from the VERIFIED TOKEN (auth.js) â€” the name is not
     // taken from req.body, so one user can never spend another user's scans
     // (or dodge their own limit) by sending a different phone/email.
     const id = identityOf(req);
     const ent = await entitlementsFor(id);
-    if (!ent.subscribed && ent.scans_used >= SCAN_LIMIT_FREE) {
-      return res.status(403).json({
-        error: 'scan_limit_reached',
-        scans_used: ent.scans_used,
-        scans_limit: SCAN_LIMIT_FREE,
-        scans_remaining: 0,
-        scan_day: ent.scan_day,
-        reset_at: ent.reset_at,
-      });
+    if (!ent.subscribed) return res.status(403).json({ error: 'pro_required' });
+    if (ent.scans_used >= SCAN_LIMIT_DAILY) {
+      return res.status(403).json({ error: 'scan_limit_reached', ...ent });
     }
-
-    // Take the scan BEFORE the expensive AI call, in one atomic
-    // check-and-increment. Reserving up front is what closes the parallel
-    // request hole: N simultaneous requests can no longer all read "2 of 3
-    // used" and all pass. Pro/admin never reserve (no limit to spend).
-    let reservation = null;
-    if (!ent.subscribed) {
-      const r = await reserveScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
-      if (!r.ok) {
-        // Either the allowance is genuinely gone, or the counter store
-        // could not be written. Both fail closed — no free analysis.
-        const usedCount = r.used == null ? SCAN_LIMIT_FREE : r.used;
-        return res.status(403).json({
-          error: 'scan_limit_reached',
-          scans_used: usedCount,
-          scans_limit: SCAN_LIMIT_FREE,
-          scans_remaining: Math.max(0, SCAN_LIMIT_FREE - usedCount),
-          scan_day: ent.scan_day,
-          reset_at: ent.reset_at,
-        });
-      }
-      reservation = r;
+    // Reserve from the same daily allowance used by barcode scans.
+    let reservation = await reserveScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
+    if (reservation.unavailable) return res.status(503).json({ error: 'temporarily_unavailable' });
+    if (!reservation.ok) {
+      return res.status(403).json({ error: 'scan_limit_reached', ...ent,
+        scans_used: reservation.used ?? SCAN_LIMIT_DAILY, scans_remaining: 0 });
     }
 
     // From here on the scan is paid for. Any failure below must hand it
     // back, so a Gemini error never burns a user's allowance.
     //
     // AWAITED, deliberately: on a serverless host the function is frozen the
-    // moment the response is sent, and an un-awaited refund is simply lost —
+    // moment the response is sent, and an un-awaited refund is simply lost â€”
     // which is exactly the "paid for a photo that failed" bug the refund was
     // added to prevent. The write is a single transaction, so the wait is
     // milliseconds.
@@ -1267,24 +1310,25 @@ app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'),
       const jpegBuffer = await prepareImage(req.file.buffer, req.file.mimetype);
       const base64 = jpegBuffer.toString('base64');
 
-      const resp = await geminiGenerate(scanRequest(base64));
+      const resp = await geminiGenerate(scanRequest(base64, correction), 'scan');
 
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
 
       json = parseScanResponse(data);
+      verifyScanCorrection(json, correction);
     } catch (e) {
-      // The analysis failed AFTER the scan was reserved — hand it back so a
+      // The analysis failed AFTER the scan was reserved â€” hand it back so a
       // Gemini/parse error never costs the user an allowance.
       await refundScan();
       throw e;
     }
 
     // The scan was already reserved up front, so there is nothing left to
-    // increment here — these are just the numbers the reservation produced.
+    // increment here â€” these are just the numbers the reservation produced.
     // Pro/admin never reserved, so they still report the untouched count.
     let scansUsed = reservation ? reservation.used : ent.scans_used;
-    let scansLimit = ent.subscribed ? null : SCAN_LIMIT_FREE;
+    let scansLimit = SCAN_LIMIT_DAILY;
 
     // A single dish is the common case; a model that returns a non-array (or
     // an array of junk) falls back to the flat top-level shape, which older
@@ -1296,7 +1340,7 @@ app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'),
       dishes = [{ ...json, name: json.meal_name || json.name }];
     }
 
-    // Total edible weight of EVERYTHING visible — the app uses it as the
+    // Total edible weight of EVERYTHING visible â€” the app uses it as the
     // starting serving, so one egg opens at ~55 g instead of a fixed 100 g.
     // The model's total wins; without one, the per-dish weights are summed;
     // 100 g preserves the old behaviour when neither was sent. Clamped so a
@@ -1312,7 +1356,7 @@ app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'),
         // optional: an older prompt, or a photo where the components cannot be
         // told apart, sends nothing and the app falls back to the dish itself.
         // When the dish has no weight of its own but its components do, the
-        // components' sum is the dish — a single "one egg" scan stays one egg.
+        // components' sum is the dish â€” a single "one egg" scan stays one egg.
         grams: dishGramsFrom(d, ingredients),
         ingredients,
       };
@@ -1331,6 +1375,7 @@ app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'),
       scan_day: ent.scan_day,
       reset_at: ent.reset_at
     };
+    if (correction) normalized.correction_applied = true;
 
     // A low-confidence or "Unknown" result is not a real identification. The
     // app's low-confidence banner tells the user such a scan is NOT counted,
@@ -1360,7 +1405,7 @@ app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'),
         reservation = null;
         scansUsed = used;
         normalized.scans_used = used;
-        normalized.scans_remaining = Math.max(0, SCAN_LIMIT_FREE - used);
+        normalized.scans_remaining = Math.max(0, SCAN_LIMIT_DAILY - used);
         refunded = true;
       }
     }
@@ -1395,7 +1440,7 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
   try {
     const { weight, height, age, gender, goal, activity, diet } = req.body || {};
     // Presence was the only check here, so a Pro client could post "abc" or a
-    // 5 cm height and get a plan for BMI NaN — a paid Gemini call wasted on a
+    // 5 cm height and get a plan for BMI NaN â€” a paid Gemini call wasted on a
     // nonsensical answer. Bound the numbers before any arithmetic runs.
     const num = (v) => (typeof v === 'number' ? v : Number(v));
     const w = num(weight);
@@ -1415,7 +1460,7 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
     // The AI meal plan is a PRO feature, gated exactly like /chat: a plan is a
     // Gemini call we pay for, so a signed-in free user must not be able to
     // generate one. The app already shows free users the subscribe screen
-    // instead of the plan builder, but the client is not the authority — this
+    // instead of the plan builder, but the client is not the authority â€” this
     // is what makes that paywall real rather than cosmetic.
     //
     // Placed after the input check (matching /chat's order) so a malformed
@@ -1427,6 +1472,8 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
         message: 'The AI meal plan is a Pro feature. Upgrade to build your plan.',
       });
     }
+
+    if (!await reserveFeature(req, res, 'diet', DIET_DAILY_LIMIT)) return;
 
     const sex = gender === 'female' ? 'female' : 'male';
     const bmr = sex === 'male'
@@ -1450,7 +1497,7 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
     // Mirrors lib/models/diet_profile.dart, because the app prints its OWN
     // targets next to this plan: the plan's meals have to add up to the numbers
     // on that screen. The old figures (2.0 g/kg on a loss goal, and a plain
-    // TDEE − 500 with no floor) disagreed with it on both counts — the header
+    // TDEE âˆ’ 500 with no floor) disagreed with it on both counts â€” the header
     // said 1.8 g/kg and 1,200 kcal while the meals were built for a lower
     // protein target and, for a small sedentary user, a sub-1,200 deficit.
     const SAFE_MIN_KCAL = sex === 'female' ? 1200 : 1500;
@@ -1478,7 +1525,7 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
     });
 
     const callGemini = async (p) => {
-      const resp = await geminiGenerate({ contents: [{ parts: [{ text: p }] }] });
+      const resp = await geminiGenerate({ contents: [{ parts: [{ text: p }] }] }, 'diet');
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
       const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
@@ -1489,7 +1536,7 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
 
     let plan = await callGemini(prompt);
 
-    // An instruction alone is not a guarantee — verify the returned plan and
+    // An instruction alone is not a guarantee â€” verify the returned plan and
     // retry once with the offending items called out. If the retry still
     // violates the diet, fail loudly rather than serve meat to a vegetarian.
     const forbiddenFood = wantsVegan ? NON_VEGAN_RE : NON_VEG_RE;
@@ -1499,11 +1546,11 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
         `${prompt}\n\nYour previous plan was rejected: it contained forbidden items ` +
         `("${offender}"). Regenerate the same one-day plan but strictly ` +
         (wantsVegan
-          ? 'vegan — no animal ingredients in any meal, snack or tip.'
-          : 'vegetarian — no meat, fish, poultry, eggs or seafood in any meal, snack or tip.')
+          ? 'vegan â€” no animal ingredients in any meal, snack or tip.'
+          : 'vegetarian â€” no meat, fish, poultry, eggs or seafood in any meal, snack or tip.')
       );
       if (forbiddenFood.test(dietCheckText(retry, wantsVegan))) {
-        // Deliberate, user-facing message — sent as SafeError so it survives
+        // Deliberate, user-facing message â€” sent as SafeError so it survives
         // the sanitizing catch below (diet_plan.test.js pins this wording).
         throw new SafeError(`The AI could not produce a ${wantsVegan ? 'vegan' : 'vegetarian'} plan. Please try again.`);
       }
@@ -1519,7 +1566,7 @@ app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), a
 // The identifier an account has PROVED it owns, or null.
 //
 // `identifier` is the email/phone the legacy tables and userIndex are keyed by,
-// and any signed-in token can carry any email string it likes — an
+// and any signed-in token can carry any email string it likes â€” an
 // email/password account can sit on an address it never verified. Indexing that
 // address lets it claim a `userIndex/{email}` document, and resolveUid() would
 // then hand the REAL owner's later sign-in the impostor's uid: their restored
@@ -1537,7 +1584,7 @@ registerAdminDashboard(app, { requireAuth, identityOf, firestore, proUntilActive
 
 app.post('/register', requireAuth, async (req, res) => {
   try {
-    // The name is user data the client may choose; the IDENTITY is not — it
+    // The name is user data the client may choose; the IDENTITY is not â€” it
     // comes from the verified token (auth.js), never from the request body.
     const { name } = req.body;
     // Bounded: the app caps a nickname at 15 characters, but this is a public
@@ -1561,7 +1608,7 @@ app.post('/register', requireAuth, async (req, res) => {
     const user = await dbq('SELECT * FROM users WHERE phone = $1', [identifier]);
     const row = user.rows[0] || {};
     // Firestore mirror: user doc + identifier index (best-effort). NOTE: the
-    // mirror never writes `subscribed` — registration must not touch an
+    // mirror never writes `subscribed` â€” registration must not touch an
     // existing user's paid state, and on the DB-less deployment the Postgres
     // row is empty so `row.subscribed` would be undefined (which the Admin
     // SDK rejects as an invalid field value).
@@ -1573,7 +1620,7 @@ app.post('/register', requireAuth, async (req, res) => {
           email: email || null,
           name: safeName,
         }, { merge: true });
-        // Only an identifier the account has proved it owns may be indexed —
+        // Only an identifier the account has proved it owns may be indexed â€”
         // see trustedIdentifier().
         if (trustedIdentifier(id) === identifier) {
           await firestore.set('userIndex/' + identifier, { uid: fUid, name: safeName }, { merge: true });
@@ -1588,7 +1635,7 @@ app.post('/register', requireAuth, async (req, res) => {
 
 // Returns the stored profile name for an identifier (phone or email) so the
 // app can restore a previously-chosen nickname after a reinstall / on a new
-// device — an existing user must never be re-asked for a nickname.
+// device â€” an existing user must never be re-asked for a nickname.
 app.get('/user/profile', requireAuth, async (req, res) => {
   try {
     // Query params are ignored: the profile returned is always the caller's.
@@ -1624,7 +1671,7 @@ app.get('/user/profile', requireAuth, async (req, res) => {
 // Saves a renamed profile to the ACCOUNT.
 //
 // GET /user/profile above is what a fresh install calls to restore the name,
-// and it reads `userIndex` — which only /register ever wrote. A rename never
+// and it reads `userIndex` â€” which only /register ever wrote. A rename never
 // reached it, so uninstalling and signing in again fetched the registration
 // name and visibly undid the rename. This writes every copy the restore path
 // and the boards read, so the name follows the account, not the device.
@@ -1686,7 +1733,7 @@ function generateReferralCode() {
 }
 
 // Referral code helper: Firestore-first (DB-less deployment), then Postgres,
-// then generate — so the same code is always returned for the same user and
+// then generate â€” so the same code is always returned for the same user and
 // the Firestore-only production never regenerates codes on every call.
 async function getOrCreateReferralCode(identifier) {
   try {
@@ -1719,7 +1766,7 @@ async function getOrCreateReferralCode(identifier) {
 
 app.post('/referral/generate', requireAuth, async (req, res) => {
   try {
-    // A referral code belongs to the caller — the body's phone is ignored.
+    // A referral code belongs to the caller â€” the body's phone is ignored.
     const identifier = identityOf(req).identifier;
     if (!identifier) return res.status(400).json({ error: 'Identity required' });
     res.json({ referral_code: await getOrCreateReferralCode(identifier) });
@@ -1738,8 +1785,8 @@ app.get('/me/referral-code', requireAuth, async (req, res) => {
   }
 });
 
-// ─── Referral reward ───────────────────────────────────────────────────────
-// A referral buys BOTH accounts 30 days of Pro — which is what the app has
+// â”€â”€â”€ Referral reward â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// A referral buys BOTH accounts 30 days of Pro â€” which is what the app has
 // always told the user ("both get Pro free for a month", ReferralService
 // returns 'free_month'). The old version wrote `subscribed: true` with NO end
 // date, so one code made two accounts Pro forever.
@@ -1747,10 +1794,10 @@ app.get('/me/referral-code', requireAuth, async (req, res) => {
 // It had two more holes:
 //   - The "already used a code" guard read only Postgres. Production runs
 //     Firestore-only, so that query always came back empty and the guard never
-//     fired — a code could be applied again and again, and the referrer earned
+//     fired â€” a code could be applied again and again, and the referrer earned
 //     permanent Pro each time.
 //   - Self-referral was only blocked by comparing the referrer's PHONE, which
-//     is NULL on the Firestore-only path, against a non-null identifier — so
+//     is NULL on the Firestore-only path, against a non-null identifier â€” so
 //     the check could never succeed there.
 //
 // Now the Firestore transaction is the authority: it checks "already used"
@@ -1758,7 +1805,7 @@ app.get('/me/referral-code', requireAuth, async (req, res) => {
 // UID as well as by identifier.
 const REFERRAL_PRO_DAYS = 30;
 
-// Later of two Pro end dates — extending a Pro window must never shorten one
+// Later of two Pro end dates â€” extending a Pro window must never shorten one
 // the user already has (paid, an earlier referral, ...).
 function laterOfProUntil(a, b) {
   const ta = Date.parse(a || '') || 0;
@@ -1850,7 +1897,7 @@ app.post('/referral/apply', requireAuth, rateLimit('/referral/apply'), async (re
       if (alreadyUsed) return res.status(400).json({ error: 'Already used a referral code' });
     }
 
-    // Legacy Postgres mirror. It records the referral and the WINDOW — never a
+    // Legacy Postgres mirror. It records the referral and the WINDOW â€” never a
     // permanent `subscribed = true`, which is the bug being fixed here.
     if (dbAvailable && phone) {
       await dbq('UPDATE users SET referred_by = $1 WHERE phone = $2', [upper, phone]);
@@ -1888,7 +1935,7 @@ app.get('/meals/:phone', requireAuth, async (req, res) => {
   }
 });
 
-// ─── Meal backup ───────────────────────────────────────────────────────────
+// â”€â”€â”€ Meal backup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // REMOVED: GET /meals/list/:phone and POST /meals/remove (audit).
 // A comment here used to claim "the app's MealSyncService always used" them,
 // which is false: MealSyncService writes and reads the `meals` COLLECTION IN
@@ -1931,7 +1978,7 @@ app.post('/meals/sync', requireAuth, async (req, res) => {
     }
 
     // Firestore mirror: replace the user's meal docs to match Postgres
-    // (best-effort — Postgres stays the source of truth in Phase 1).
+    // (best-effort â€” Postgres stays the source of truth in Phase 1).
     {
       const fUid = await firestore.resolveUid(phone);
       if (fUid) {
@@ -1974,12 +2021,12 @@ app.post('/meals/sync', requireAuth, async (req, res) => {
   }
 });
 
-// ─── Meal photo cloud backup (Pro, opt-in) ─────────────────────────────────
+// â”€â”€â”€ Meal photo cloud backup (Pro, opt-in) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // The app (lib/services/meal_photo_sync.dart) uploads, restores and deletes a
 // meal's photo through THESE routes. They were missing from this backend, so
 // the whole feature silently did nothing: every upload answered 404 and the app
 // treats a failed upload as best-effort, so nobody was told the backup was
-// never happening. Photos live in `mealPhotos/{uid}:{mealId}` — a Firestore
+// never happening. Photos live in `mealPhotos/{uid}:{mealId}` â€” a Firestore
 // document written only by the Admin SDK, which is also where the Pro gate
 // lives (firestore.rules denies clients the collection outright).
 const PHOTO_DOC_MAX_BYTES = 700 * 1024; // Firestore caps a document at 1 MiB
@@ -2031,7 +2078,7 @@ app.post(
       }
       // Pro gate: the Settings toggle is cosmetic on its own, so the server
       // decides. A lapsed Pro account keeps the copies it already has and can
-      // still delete them — it just cannot store new ones.
+      // still delete them â€” it just cannot store new ones.
       const ent = await entitlementsFor(id);
       if (!ent.subscribed) return res.status(403).json({ error: 'pro_required' });
       if (!(await ownedMeal(id.uid, mealId))) {
@@ -2138,7 +2185,7 @@ app.delete('/meals/:mealId/photo', requireAuth, async (req, res) => {
   }
 });
 
-// ─── Leaderboard: server-scored weekly boards ───────────────────────────────
+// â”€â”€â”€ Leaderboard: server-scored weekly boards â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // The app posts its raw activity once per sync; the SERVER scores it with
 // `leaderboard.js` and writes the board entries through the Admin SDK (which
 // bypasses firestore.rules, so clients cannot write points at all).
@@ -2149,7 +2196,7 @@ app.delete('/meals/:mealId/photo', requireAuth, async (req, res) => {
 //         waterGoal? } ] }
 // Meals, habits and water are re-read from Firestore here and only fall back to
 // the client's numbers when that read fails, so a modified app cannot inflate
-// them. Steps and weigh-ins exist only on the phone, so they are asserted — and
+// them. Steps and weigh-ins exist only on the phone, so they are asserted â€” and
 // bounded (`stepCeiling` refuses "20,000 steps at 00:30").
 const MAX_MOVES_PER_WEEK = 3;
 const LEADERBOARD_META = 'leaderboardMeta';
@@ -2169,8 +2216,8 @@ function dayKeyOf(value) {
 // (the caller then falls back to the client's counts rather than scoring zero).
 //
 // Only the days of the week being scored are read. This used to fetch EVERY
-// meal the account had ever logged on every sync — a cost that grew with the
-// history it could never score — so a long-time user paid for their whole log
+// meal the account had ever logged on every sync â€” a cost that grew with the
+// history it could never score â€” so a long-time user paid for their whole log
 // each time the app opened.
 //
 // Both date shapes are queried: the app writes `date` as an ISO string and the
@@ -2238,7 +2285,7 @@ async function readMealDays(db, uid, week) {
 // Claims a display name that is unique on [scope].
 //
 // This used to read the ENTIRE district board and compare the names in memory,
-// which costs the most exactly where the feature matters — a big district, on
+// which costs the most exactly where the feature matters â€” a big district, on
 // every sync. Board rows carry `nameKey` (the case- and punctuation-insensitive
 // form the app already compares by), so one equality query answers it.
 async function claimName(db, weekId, scope, uid, rawName) {
@@ -2270,7 +2317,7 @@ async function claimName(db, weekId, scope, uid, rawName) {
 
 // Commit queued set/delete operations in chunks. A Firestore commit accepts at
 // most 500 operations, so anything larger is split instead of failing the whole
-// sync — the board cleanup below adds one delete per board the account left.
+// sync â€” the board cleanup below adds one delete per board the account left.
 const COMMIT_CHUNK = 400;
 
 async function commitOps(db, ops) {
@@ -2309,14 +2356,14 @@ async function readDietProfile(db, uid) {
 // Weigh-ins are asserted by the phone, not read from Firestore.
 //
 // `weightLog` used to be read here and OR'd with the client's own flag, so the
-// read changed nothing a caller could not already claim — and no client build
+// read changed nothing a caller could not already claim â€” and no client build
 // writes that collection any more (weight history lives in WeightStore), which
 // meant the read was two requests for a document that never existed. Only the
 // flag is left, bounded to 5 points a day by the scoring table.
 // Steps are the one activity the server has to REMEMBER on its own: the phone's
 // own step sensor counts them, and no other stored document knows them. Keeping
 // the day totals here is what makes yesterday's movement points survive a
-// reinstall, a new phone, or a day the app was never opened — the board is
+// reinstall, a new phone, or a day the app was never opened â€” the board is
 // recomputed from this log plus Firestore (meals, habits, water, weigh-ins).
 const STEP_LOG = 'stepLog';
 const STEP_LOG_DAYS = 60;
@@ -2362,13 +2409,13 @@ async function writeStepDays(db, uid, days) {
   return ok;
 }
 
-// ── Account-scoped step history ──────────────────────────────────────────
+// â”€â”€ Account-scoped step history â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
 // Steps used to reach the server only through /leaderboard/sync, which rejects
 // an account that has not joined a board (`area_required`). So a non-member's
 // walking lived on one phone only and a reinstall destroyed it. These two
 // routes store the per-day totals against the verified account instead, which
-// is what makes "delete and reinstall, sign in, steps are back" true — with or
+// is what makes "delete and reinstall, sign in, steps are back" true â€” with or
 // without Health Connect and with or without a leaderboard entry.
 app.post('/steps/sync', requireAuth, rateLimit('/steps/sync'), async (req, res) => {
   try {
@@ -2450,12 +2497,12 @@ function waterOn(habitData, key) {
   return Number.isFinite(value) ? value : 0;
 }
 
-// ─── Week scoring, shared by the public board and friends leagues ────────
+// â”€â”€â”€ Week scoring, shared by the public board and friends leagues â”€â”€â”€â”€â”€â”€â”€â”€
 // The facts and the table must be the same on both boards: a private league
 // is a smaller audience, never an easier set of rules. Extracted verbatim
 // from /leaderboard/sync so there is exactly one scoring path.
 async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
-  // ── Per-day client facts ────────────────────────────────────────────
+  // â”€â”€ Per-day client facts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const clientDays = new Map();
   const rawDays = Array.isArray(body.days)
     ? body.days
@@ -2474,7 +2521,7 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
     clientDays.set(today, body);
   }
 
-  // ── Server-side truth ───────────────────────────────────────────────
+  // â”€â”€ Server-side truth â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const [meals, habits, profile, storedSteps, scanDays] = await Promise.all([
     readMealDays(db, uid, week),
     readHabitDay(db, uid),
@@ -2549,7 +2596,7 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
     if (rawSteps > 0) stepLog[key] = rawSteps;
     // What this week may be SCORED on. Two caps, neither of which touches the
     // stored history: the plan's daily ceiling (a free account scores at most
-    // 5,000 steps), and MAX_SCORED_DAY_STEPS for everyone — 30,000 steps is
+    // 5,000 steps), and MAX_SCORED_DAY_STEPS for everyone â€” 30,000 steps is
     // already a very long day, and scoring the storage ceiling would let a
     // doctored week buy the full movement bucket seven days running.
     const steps = Math.min(
@@ -2618,7 +2665,7 @@ app.post(
         return res.status(403).json({ error: 'leaderboard_suspended' });
       }
 
-      // ── Where this account competes, with the 3-moves-a-week limit ──────
+      // â”€â”€ Where this account competes, with the 3-moves-a-week limit â”€â”€â”€â”€â”€â”€
       let meta = null;
       try {
         const doc = await db.collection(LEADERBOARD_META).doc(uid).get();
@@ -2660,7 +2707,7 @@ app.post(
       );
       const weekPoints = moderation?.resetWeek === week.week ? 0 : scoredWeekPoints;
 
-      // ── Display name, unique on the board it lands on ──────────────────
+      // â”€â”€ Display name, unique on the board it lands on â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
       const claimedName =
         typeof body.name === 'string' && body.name.trim()
           ? body.name
@@ -2676,12 +2723,12 @@ app.post(
       // survives without its steps would score zero tomorrow.
       await writeStepDays(db, uid, stepLog);
 
-      // ── Write the three boards ─────────────────────────────────────────
+      // â”€â”€ Write the three boards â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
       // Queued as plain operations, committed in chunks (see commitOps): a
       // commit is capped at 500 operations, and the cleanup below used to queue
       // a delete for EVERY scope in the week. That collection grows with each
       // district that scores (India has 700+), so one week could exceed the cap
-      // and fail the whole sync for everyone — stalling the feature.
+      // and fail the whole sync for everyone â€” stalling the feature.
       const ops = [];
       // Marker documents: a scope (or week) that only holds subcollections is
       // invisible to `.get()`, and both the stale-board cleanup below and the
@@ -2722,7 +2769,7 @@ app.post(
       }
       // Leaving a district must not leave a row behind on the old board. Only
       // the boards this account was actually on can hold such a row, and the
-      // meta document remembers that area — so the cleanup is the account's own
+      // meta document remembers that area â€” so the cleanup is the account's own
       // three boards, never every scope in the week.
       const previousState = meta ? lb.stateKey(meta.stateKey) : null;
       const previousDistrict = meta ? lb.slug(meta.districtKey || '') : '';
@@ -2780,7 +2827,7 @@ app.post(
   }
 );
 
-// ─── Restore this account's leaderboard state ──────────────────────────────
+// â”€â”€â”€ Restore this account's leaderboard state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Join state, area and step history used to live ONLY in the phone's
 // SharedPreferences, so uninstalling the app (or signing in on a new phone)
 // lost all three: the page asked a joined user to join again, and yesterday's
@@ -2859,7 +2906,7 @@ app.post('/leaderboard/leave', requireAuth, async (req, res) => {
     // One batched delete, aimed at the boards this account could be on.
     //
     // This used to read EVERY scope in the week and then make one request per
-    // row, and it only ever cleaned the CURRENT week — last week's row (name
+    // row, and it only ever cleaned the CURRENT week â€” last week's row (name
     // and points included) stood until the 28-day cron. Now the account's own
     // area tells us the three boards, the weeks still inside retention are
     // covered, and the whole thing is one commit (chunked, see commitOps).
@@ -2928,12 +2975,12 @@ app.post('/leaderboard/leave', requireAuth, async (req, res) => {
   }
 });
 
-// ─── Private friends leagues (Pro) ─────────────────────────────────────────
+// â”€â”€â”€ Private friends leagues (Pro) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 //
 // A small, invite-only weekly board for people who already know each other.
 // The score is NOT a separate number: the same `scoreWeekFacts()` pass that
 // ranks the public board writes these rows, so a private league can never pay
-// more (or less) than the public one — a "friends" board is a smaller
+// more (or less) than the public one â€” a "friends" board is a smaller
 // audience, not an easier set of rules.
 //
 // Collections:
@@ -3027,7 +3074,7 @@ async function grantInviteTrial(uid) {
   }
 }
 
-// Members who arrived through an invite, newest first — what the inviter sees
+// Members who arrived through an invite, newest first â€” what the inviter sees
 // as "Riya joined with your invite". Capped and name-only: the league board
 // already shows points, this is the social half.
 async function friendInvites(leagueId, uid) {
@@ -3161,7 +3208,7 @@ async function removeFriendLeague(leagueId, code) {
   if (code) await firestore.del(FRIEND_CODES + '/' + code);
 }
 
-// ─── Friends-league invite links ──────────────────────────────────────────
+// â”€â”€â”€ Friends-league invite links â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // A shared invite is a plain https link: https://<host>/join/ABC123.
 //
 // Android intercepts it when MacroSnap is installed (the app registers this
@@ -3179,21 +3226,21 @@ const PLAY_STORE_URL =
 // https://<host>/join/CODE in the app and every invite falls through to the
 // browser, even for someone who already has MacroSnap.
 //
-// The fingerprints are the app-signing certificate SHA-256s (Play Console →
-// App integrity → App signing key certificate), a comma-separated list so the
+// The fingerprints are the app-signing certificate SHA-256s (Play Console â†’
+// App integrity â†’ App signing key certificate), a comma-separated list so the
 // upload key and Play's signing key can both be trusted during a rollout. The
 // variable is configuration, not code: the certificate is public, so no
 // secret material lives here.
 // The certificate that signs the APKs published with each release. Its digest is
-// public — it ships inside every APK — so it belongs in the repo rather than in
+// public â€” it ships inside every APK â€” so it belongs in the repo rather than in
 // configuration nobody remembers to set. This file used to answer `[]` whenever
 // ASSETLINKS_SHA256 was unset, which is a valid App Links response that verifies
 // NOTHING: Android therefore sent every /join link to the browser, and the
 // browser (identifying as Android) was redirected to the Play Store.
 //
 // Play-installed builds are signed by Google's app-signing key instead, so that
-// digest still has to be added through ASSETLINKS_SHA256 (Play Console → App
-// integrity → App signing key certificate). Both keys are trusted at once, which
+// digest still has to be added through ASSETLINKS_SHA256 (Play Console â†’ App
+// integrity â†’ App signing key certificate). Both keys are trusted at once, which
 // is what a rollout needs anyway.
 const KNOWN_SIGNING_SHA256 = [
   '24:0F:92:80:E7:47:23:71:93:AF:36:7B:54:90:15:F8:DC:EB:B2:78:1A:30:8D:2F:CD:56:36:04:B7:9F:84:4F',
@@ -3251,7 +3298,7 @@ ${codeLine}
 
 // Android visitors need the app, not the store. This page asks Android to start
 // MacroSnap through an `intent://` URL that names the package, which starts the
-// app WITHOUT Digital Asset Links verification — the case that matters while a
+// app WITHOUT Digital Asset Links verification â€” the case that matters while a
 // build is signed by a key assetlinks.json does not list. With no app installed
 // Chrome follows `browser_fallback_url` to the store, still carrying the invite
 // as the install referrer, so nothing is lost.
@@ -3282,7 +3329,7 @@ text-decoration:none}
 </style></head><body><main>
 <h1>You have a MacroSnap league invite</h1>
 <p class="code">${code}</p>
-<p id="hint">Opening MacroSnap…</p>
+<p id="hint">Opening MacroSnapâ€¦</p>
 <a class="btn" href="${intentUrl}">Open MacroSnap</a>
 <a class="btn alt" href="${storeUrl}">Get it on Google Play</a>
 <script>
@@ -3317,7 +3364,7 @@ app.get('/join/:code', (req, res) => {
 });
 
 // Invite-funnel counters. One document per event, so the owner can count
-// installs→opens→joins with a Firestore query instead of guessing whether the
+// installsâ†’opensâ†’joins with a Firestore query instead of guessing whether the
 // link, the referrer or the paywall is where invites die. Unauthenticated on
 // purpose: the referrer is read before anyone signs in. Only the fixed event
 // names below are accepted, and the body is never trusted for anything else.
@@ -3485,7 +3532,7 @@ app.post('/friends/join', requireAuth, rateLimit('/friends/join'), async (req, r
     let trialDays = 0;
     if (!(await isProAccount(id))) {
       // A free account that came here through an invite gets the configured
-      // window instead of a paywall — one per account, and 0 (paywall) when
+      // window instead of a paywall â€” one per account, and 0 (paywall) when
       // INVITE_TRIAL_DAYS is unset.
       trialDays = await grantInviteTrial(uid);
       if (!trialDays) return res.status(403).json({ error: 'pro_required' });
@@ -3731,7 +3778,7 @@ app.post('/friends/sync', requireAuth, rateLimit('/friends/sync'), async (req, r
 // A profile edit is not a scoring round.
 //
 // Renaming or changing the picture used to call /leaderboard/sync AND
-// /friends/sync — two full passes that re-read a week of meals, habits, water
+// /friends/sync â€” two full passes that re-read a week of meals, habits, water
 // and weigh-ins to recompute points a label cannot move, and that wrote board
 // rows for an account which had never joined. This route writes only the fields
 // that changed, and only onto rows that ALREADY EXIST: an account with no board
@@ -3761,7 +3808,7 @@ app.post('/profile/publish', requireAuth, rateLimit('/profile/publish'), async (
     const db = firestore.getDb();
     const week = lb.isoWeek().week;
 
-    // ── Where this account is, if anywhere ─────────────────────────────────
+    // â”€â”€ Where this account is, if anywhere â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
     const stateKey = meta ? lb.stateKey(meta.stateKey) : null;
     const districtKey = meta ? lb.slug(meta.districtKey || '') : '';
@@ -3769,7 +3816,7 @@ app.post('/profile/publish', requireAuth, rateLimit('/profile/publish'), async (
       !!meta && meta.joined === true && meta.week === week && stateKey && districtKey;
     const scopes = onBoard ? lb.boardsFor(stateKey, districtKey) : [];
 
-    // ── Display name, unique on the board it lands on ──────────────────────
+    // â”€â”€ Display name, unique on the board it lands on â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     if (hasName) {
       // The same check as the sync, narrowed to the one board a clash can
       // happen on. A failed read publishes the plain name rather than failing
@@ -3786,7 +3833,7 @@ app.post('/profile/publish', requireAuth, rateLimit('/profile/publish'), async (
     let boards = 0;
     let leagues = 0;
 
-    // ── Public board: this week's rows, where the account already has one ──
+    // â”€â”€ Public board: this week's rows, where the account already has one â”€â”€
     for (const scope of scopes) {
       const ref = db
         .collection('leaderboard')
@@ -3804,7 +3851,7 @@ app.post('/profile/publish', requireAuth, rateLimit('/profile/publish'), async (
       boards += 1;
     }
 
-    // ── Private leagues: membership and this week's league row ─────────────
+    // â”€â”€ Private leagues: membership and this week's league row â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     for (const leagueId of await friendIndexIds(uid)) {
       const members = db
         .collection(FRIEND_LEAGUE)
@@ -3902,7 +3949,7 @@ app.post('/friends/leave', requireAuth, rateLimit('/friends/leave'), async (req,
   }
 });
 
-// ─── Leaderboard cleanup (cron) ─────────────────────────────────────────────
+// â”€â”€â”€ Leaderboard cleanup (cron) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Weekly boards are disposable: a row is a name and a number for one week. This
 // removes boards older than four weeks so the collection cannot grow forever.
 // Fail closed: without a matching CRON_SECRET nothing is deleted.
@@ -3972,7 +4019,7 @@ async function leaderboardGc(req, res) {
 app.post('/cron/leaderboard-gc', leaderboardGc);
 app.get('/cron/leaderboard-gc', leaderboardGc);
 
-// ─── Habits & Water Log ─────────────────────────────────────────────────────
+// â”€â”€â”€ Habits & Water Log â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // REMOVED: POST /habits/sync and GET /habits/list/:phone (audit).
 // The comment that used to sit here said the Flutter app's MealSyncService
 // "hits" these routes. It does not: habits are written to and read from the
@@ -3980,9 +4027,13 @@ app.get('/cron/leaderboard-gc', leaderboardGc);
 // _db.collection('habitData')), and the app contains no '/habits/sync' or
 // '/habits/list' call anywhere. They were dead, so they are removed.
 
+playBilling.register(app, { requireAuth, rateLimit, identityOf, sendFailure });
+registerFoodCatalog(app, { requireAuth, rateLimit, identityOf, firestore });
+registerTextLog(app, { requireAuth, rateLimit, identityOf, entitlementsFor, firestore, geminiGenerate, istDayKey });
+
 registerPaymentRoutes(app, {
   razorpay, firestore, requireAuth, rateLimit, identityOf, entitlementsFor,
-  introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive,
+  introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive, playBilling,
 });
 
 // Everything the app needs to show the free-scan allowance: the server is
@@ -4001,11 +4052,11 @@ app.get('/me/entitlements', requireAuth, async (req, res) => {
 
 // --- Subscription verification (Firestore first, Postgres fallback) ------
 // Grants or reports the one-time 30-day free plan. Called by the app at
-// startup and after login — that is also what hands existing users their
+// startup and after login â€” that is also what hands existing users their
 // trial after an app update.
 app.get('/trial/status', requireAuth, async (req, res) => {
   try {
-    // FREE TRIALS ARE REMOVED — for existing and new users alike. The endpoint
+    // FREE TRIALS ARE REMOVED â€” for existing and new users alike. The endpoint
     // still answers so older installed app versions receive a clean "no
     // trial" answer and drop their stored countdown (the server's no-trial
     // verdict is authoritative) instead of erroring on the removed grant.
@@ -4022,11 +4073,11 @@ app.get('/trial/status', requireAuth, async (req, res) => {
 //
 // Wipes ALL of the user's data (Postgres + Firestore) and keeps exactly one
 // thing: a tombstone holding an HMAC fingerprint of the identifier and the
-// deletion timestamp. It exists so the once-per-account ₹1 first month cannot
-// be collected again by deleting and re-registering — see tombstoneFingerprint
+// deletion timestamp. It exists so the once-per-account â‚¹1 first month cannot
+// be collected again by deleting and re-registering â€” see tombstoneFingerprint
 // for why the record is a keyed hash rather than the email, and
 // TOMBSTONE_RETENTION_MONTHS for how long it lives.
-// Deletes every document matching [query], in batches of 400 — Firestore caps
+// Deletes every document matching [query], in batches of 400 â€” Firestore caps
 // a commit at 500 writes, so the old "one batch for the whole account" broke
 // silently for anyone with more than 500 meals. Throws on failure: the caller
 // records it instead of reporting a clean deletion.
@@ -4058,16 +4109,25 @@ app.post('/account/delete', requireAuth, async (req, res) => {
     //    gone, nothing reads its marker, and "when this person started a trial
     //    that no longer exists" is not something worth remembering about a
     //    deleted account.
-    const fUid = await firestore.resolveUid(identifier);
+    const fUid = id.uid || await firestore.resolveUid(identifier);
+    // Preserve the token index until Play confirms renewal cancellation.
+    if (fUid && firestore.isEnabled()) {
+      try { await playBilling.cancelForDeletion(fUid); }
+      catch (err) {
+        console.error('[account/delete] Play cancellation failed:', err.message);
+        return res.status(503).json({ error: 'play_cancellation_failed',
+          message: 'Google Play cancellation could not be confirmed. No account data was deleted. Check your Play subscriptions and retry.' });
+      }
+    }
 
-    // 2) Write the tombstone. It holds NO email, phone or name — only an HMAC
+    // 2) Write the tombstone. It holds NO email, phone or name â€” only an HMAC
     //    fingerprint of the identifier, which is enough to answer "has this
-    //    identity spent the ₹1 month?" and useless for anything else. See
+    //    identity spent the â‚¹1 month?" and useless for anything else. See
     //    tombstoneFingerprint() for why, and for the retention window.
     const fingerprint = tombstoneFingerprint(identifier);
     // Without a real key a fingerprint enforces nothing (anyone with the
     // source can reproduce the development key), and writing one also deletes
-    // the legacy cleartext document — the only remaining evidence that this
+    // the legacy cleartext document â€” the only remaining evidence that this
     // account deleted. So a run using the development key leaves the tombstone
     // store completely alone, and says why.
     const tombstonesEnforce = Boolean(TOMBSTONE_SECRET);
@@ -4114,8 +4174,8 @@ app.post('/account/delete', requireAuth, async (req, res) => {
         }
       } catch (e) {
         // A purge that fails silently is a retention promise nobody can see
-        // breaking. The deletion itself still succeeds — this must never turn
-        // into a failed account deletion — but it has to be in the logs.
+        // breaking. The deletion itself still succeeds â€” this must never turn
+        // into a failed account deletion â€” but it has to be in the logs.
         console.error(
           'tombstone purge failed (Firestore):',
           e && e.message ? e.message : e
@@ -4146,7 +4206,7 @@ app.post('/account/delete', requireAuth, async (req, res) => {
       }
     }
 
-    // 3) Wipe personal data — Postgres.
+    // 3) Wipe personal data â€” Postgres.
     if (dbAvailable) {
       const client = await pool.connect();
       try {
@@ -4165,11 +4225,11 @@ app.post('/account/delete', requireAuth, async (req, res) => {
       }
     }
 
-    // 4) Wipe personal data — Firestore. Every step is CHECKED now. This used
+    // 4) Wipe personal data â€” Firestore. Every step is CHECKED now. This used
     //    to delete the account's meals in ONE unbounded batch (Firestore caps a
     //    commit at 500 writes), swallow every failure, skip the `mealPhotos`
     //    collection the privacy policy promises to delete, and answer
-    //    {ok:true} regardless — so a large account or a transient Firestore
+    //    {ok:true} regardless â€” so a large account or a transient Firestore
     //    error left data behind while the app said the account was gone.
     const failures = [];
     let authDeleted = false;
@@ -4315,6 +4375,9 @@ app.post('/account/delete', requireAuth, async (req, res) => {
         'leaderboardMeta',
         'stepLog',
         'scanLog',
+        'playSubscriptions',
+        'textLogUsage',
+        'aiDailyUsage',
         'friendIndex',
         'userIndex',
         'users',
@@ -4323,8 +4386,24 @@ app.post('/account/delete', requireAuth, async (req, res) => {
         const ok = await firestore.del(col + '/' + docId);
         if (!ok) note(col + '/' + docId + ' not deleted');
       }
+      // The Play account index is keyed by a hash of the Firebase UID.
+      const playAccountKey = crypto.createHash('sha256').update(fUid).digest('hex');
+      if (!await firestore.del('playAccountIds/' + playAccountKey)) {
+        note('playAccountIds not deleted');
+      }
+      // Remove stored Play tokens and contributed records for this account.
+      for (const [collection, field] of [['playPurchaseTokens', 'uid'], ['foodSubmissions', 'submittedBy']]) {
+        try {
+          const docs = await db.collection(collection).where(field, '==', fUid).get();
+          for (let i = 0; i < docs.size; i += 400) {
+            const batch = db.batch();
+            docs.docs.slice(i, i + 400).forEach((doc) => batch.delete(doc.ref));
+            await batch.commit();
+          }
+        } catch (e) { note(collection + ' not fully deleted', e); }
+      }
       // The subscription and payment records themselves, after the mandate is
-      // dead — never before, or the cancellation would have nothing to look up.
+      // dead â€” never before, or the cancellation would have nothing to look up.
       for (const doc of subs) {
         const ok = await firestore.del('subscriptions/' + doc.id);
         if (!ok) note('subscriptions/' + doc.id + ' not deleted');
@@ -4348,7 +4427,7 @@ app.post('/account/delete', requireAuth, async (req, res) => {
           authDeleted = true;
         } catch (e) {
           if (e && e.code === 'auth/user-not-found') {
-            authDeleted = true; // already gone — the desired end state
+            authDeleted = true; // already gone â€” the desired end state
           } else {
             console.error(
               '[account/delete] auth deleteUser:',
@@ -4363,7 +4442,7 @@ app.post('/account/delete', requireAuth, async (req, res) => {
     if (failures.length) {
       // 202, not 200: most of the account is gone (its sign-in may already be),
       // but the app must not claim a clean deletion. "Partly deleted" is a
-      // retryable state — neither success nor "nothing happened".
+      // retryable state â€” neither success nor "nothing happened".
       return res.status(202).json({
         ok: false,
         incomplete: true,
@@ -4388,8 +4467,7 @@ app.post('/chat', requireAuth, rateLimit('/chat'), async (req, res) => {
     }
 
     // Guru is a PRO feature. Every chat turn is billed to us through Gemini,
-    // so it is gated on the same entitlements the scans use (paid OR the
-    // one-time 30-day free plan OR the owner account). The app mirrors this
+    // so it is gated on the same paid or owner entitlements the scans use. The app mirrors this
     // by only opening the assistant for Pro users, but the check lives here
     // because the client is not the authority.
     const ent = await entitlementsFor(identityOf(req));
@@ -4399,6 +4477,8 @@ app.post('/chat', requireAuth, rateLimit('/chat'), async (req, res) => {
         message: 'Guru is a Pro feature. Upgrade to keep chatting.',
       });
     }
+
+    if (!await reserveFeature(req, res, 'chat', CHAT_DAILY_LIMIT)) return;
 
     const userMsg = message.trim().slice(0, 2000);
     const turns = (Array.isArray(history) ? history : [])
@@ -4410,7 +4490,7 @@ app.post('/chat', requireAuth, rateLimit('/chat'), async (req, res) => {
     const resp = await geminiGenerate({
       systemInstruction: { parts: [{ text: CHAT_SYSTEM_PROMPT + guruContextBlock(context) }] },
       contents: turns,
-    });
+    }, 'chat');
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
@@ -4433,11 +4513,13 @@ app.get('/subscription/status', requireAuth, async (req, res) => {
 
     // The owner is always subscribed (custom claim, never an email match).
     if (isAdminUser(id)) return res.json({ subscribed: true });
+    const play = await playBilling.status(id.uid);
+    if (play?.active) return res.json({ subscribed: true, pro_until: play.until });
 
-    // Firestore is the source of truth (Phase 3) — check users/{uid} first.
-    // introUsed rides along so the FREE answer can say whether the ₹1 intro
+    // Firestore is the source of truth (Phase 3) â€” check users/{uid} first.
+    // introUsed rides along so the FREE answer can say whether the â‚¹1 intro
     // month is still available (the paywall and upsell teasers only promise
-    // ₹1 when the server says it is real for this account).
+    // â‚¹1 when the server says it is real for this account).
     let introUsed = false;
     const fUid = await firestore.resolveUid(identifier);
     if (fUid && firestore.isEnabled()) {
@@ -4468,7 +4550,7 @@ app.get('/subscription/status', requireAuth, async (req, res) => {
           }
           return res.json({ subscribed: true, pro_until: proUntil });
         }
-        // The old 30-day free trial no longer applies to anyone — a stored
+        // The old 30-day free trial no longer applies to anyone â€” a stored
         // trial_started_at on an old doc is ignored here, exactly like in
         // entitlementsFor(). Only a paid/referral/admin account is Pro.
       } catch (_) {}
