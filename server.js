@@ -7,7 +7,7 @@ const { Pool } = require('pg');
 const firestore = require('./firestore');
 const { requireAuth, identityOf } = require('./auth');
 const { registerAdminDashboard } = require('./admin_dashboard');
-const { scanRequest, parseScanResponse, dietPlanPrompt, CHAT_SYSTEM_PROMPT, guruContextBlock } = require('./gemini_prompts');
+const { scanRequest, parseScanCorrection, verifyScanCorrection, parseScanResponse, dietPlanPrompt, CHAT_SYSTEM_PROMPT, guruContextBlock } = require('./gemini_prompts');
 const { registerPaymentRoutes } = require('./payment_routes');
 const lb = require('./leaderboard');
 
@@ -1205,6 +1205,12 @@ function normalizeIngredients(list) {
 app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No image uploaded' });
+    let correction;
+    try {
+      correction = parseScanCorrection(req.body?.item_name_correction, MAX_DISHES);
+    } catch (_) {
+      return res.status(400).json({ error: 'Invalid item correction' });
+    }
 
     // Identity comes from the VERIFIED TOKEN (auth.js) — the name is not
     // taken from req.body, so one user can never spend another user's scans
@@ -1267,12 +1273,13 @@ app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'),
       const jpegBuffer = await prepareImage(req.file.buffer, req.file.mimetype);
       const base64 = jpegBuffer.toString('base64');
 
-      const resp = await geminiGenerate(scanRequest(base64));
+      const resp = await geminiGenerate(scanRequest(base64, correction));
 
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
 
       json = parseScanResponse(data);
+      verifyScanCorrection(json, correction);
     } catch (e) {
       // The analysis failed AFTER the scan was reserved — hand it back so a
       // Gemini/parse error never costs the user an allowance.
@@ -1331,6 +1338,7 @@ app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'),
       scan_day: ent.scan_day,
       reset_at: ent.reset_at
     };
+    if (correction) normalized.correction_applied = true;
 
     // A low-confidence or "Unknown" result is not a real identification. The
     // app's low-confidence banner tells the user such a scan is NOT counted,

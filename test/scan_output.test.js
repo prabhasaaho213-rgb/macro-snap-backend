@@ -68,7 +68,33 @@ const {
   totalGramsFrom,
 } = app._scanSanitizers;
 
-const { scanRequest, parseScanResponse } = require('../gemini_prompts');
+const { scanRequest, parseScanCorrection, verifyScanCorrection, parseScanResponse } = require('../gemini_prompts');
+
+test('older clients can still recheck a detected item', () => {
+  const correction = parseScanCorrection(
+    JSON.stringify({ index: 1, detectedName: 'Tofu', name: 'Paneer' }), 12,
+  );
+  assert.ok(scanRequest('image-data', correction).contents[0].parts[0].text.includes('Paneer'));
+  verifyScanCorrection({ dishes: [{ name: 'Rice' }, { name: 'paneer' }] }, correction);
+  assert.throws(() => verifyScanCorrection({ dishes: [{ name: 'Tofu' }] }, correction));
+});
+
+test('rechecks carry bounded names and require matching dishes in order', () => {
+  const correction = parseScanCorrection(
+    JSON.stringify({ index: 1, name: 'Paneer', dishes: ['Rice', 'Tofu'] }), 12,
+  );
+  const prompt = scanRequest('image-data', correction).contents[0].parts[0].text;
+  assert.ok(prompt.includes('Paneer'));
+  const scan = { dishes: [{ name: 'Rice' }, { name: 'paneer' }] };
+  verifyScanCorrection(scan, correction);
+  assert.equal(scan.dishes[1].name, 'Paneer');
+  assert.throws(() => verifyScanCorrection(
+    { dishes: [{ name: 'Paneer' }, { name: 'Rice' }] }, correction,
+  ), /could not verify/);
+  assert.throws(() => parseScanCorrection({ index: 2, name: 'Paneer', dishes: ['Rice'] }, 12));
+  assert.throws(() => parseScanCorrection({ index: 0, name: '', dishes: ['Rice'] }, 12));
+  assert.equal(parseScanCorrection(null, 12), null);
+});
 
 test('scan asks Gemini for structured image results with the app nutrition fields', () => {
   const request = scanRequest('image-data');
