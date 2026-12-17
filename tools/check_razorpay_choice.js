@@ -3,6 +3,7 @@
 const { choiceEnabled } = require('../play_external_billing');
 const { inspectPlaySetup } = require('./check_play_setup');
 const Razorpay = require('razorpay');
+const { matchesPlan } = require('../payment_routes');
 
 async function main() {
   const configured = Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET);
@@ -15,10 +16,25 @@ async function main() {
   if (configured) {
     try {
       const r = new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET });
-      await r.plans.all({ count: 1 });
+      const plans = [];
+      for (let skip = 0; ; skip += 100) {
+        const page = await r.plans.all({ count: 100, skip });
+        const items = page.items || [];
+        plans.push(...items);
+        if (items.length < 100) break;
+      }
       console.log('Razorpay API read: OK');
+      for (const period of ['monthly', 'yearly']) {
+        const found = plans.some(plan => matchesPlan(plan, period));
+        console.log('MacroSnap ' + period + ' plan found:', found);
+        if (!found) process.exitCode = 1;
+      }
     } catch (_) { console.log('Razorpay API read: FAILED'); process.exitCode = 1; }
+  } else {
+    process.exitCode = 1;
   }
+  if (!process.env.RAZORPAY_KEY_ID?.startsWith('rzp_live_')) process.exitCode = 1;
+  if (process.argv.includes('--razorpay-only')) return;
   try {
     const result = await inspectPlaySetup();
     console.log('Play products:', JSON.stringify(result.products));

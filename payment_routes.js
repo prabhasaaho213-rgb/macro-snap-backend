@@ -3,6 +3,16 @@
 const crypto = require('crypto');
 const { choiceEnabled, createExternalBilling } = require('./play_external_billing');
 const { firstSubscriptionCharge, findCapturedSubscriptionPayment, sendAdminAlert } = require('./admin_alerts');
+const { CheckoutBusy, withSubscriptionCreation } = require('./subscription_guard');
+
+function matchesPlan(plan, period) {
+  if (!['monthly', 'yearly'].includes(period)) return false;
+  const amount = period === 'yearly' ? 99900 : 9900;
+  return plan?.item?.amount === amount && plan.item.currency === 'INR' &&
+    typeof plan.item.name === 'string' &&
+    plan.item.name.trim().toLowerCase() === 'macrosnap pro ' + period &&
+    plan.period === period && plan.interval === 1;
+}
 
 // End of the billing period the customer has ALREADY paid for, as an ISO
 // string — null when Razorpay reported no cycle, or the cycle is already over.
@@ -29,9 +39,19 @@ function registerPaymentRoutes(app, {
   introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive, playBilling,
 }) {
   const external = createExternalBilling(firestore);
+  const directRazorpayEnabled = () =>
+    process.env.RAZORPAY_DIRECT_ENABLED === 'true' && !!razorpay &&
+    !!process.env.RAZORPAY_WEBHOOK_SECRET && firestore.isEnabled() &&
+    (process.env.NODE_ENV !== 'production' ||
+      /^rzp_live_/.test(process.env.RAZORPAY_KEY_ID || ''));
   external.register(app);
   app.get('/payment/google-play/choice-config', requireAuth, (req, res) => {
     res.json({ enabled: choiceEnabled() && !!razorpay && firestore.isEnabled() });
+  });
+  // The separately distributed GitHub APK can use Razorpay without Play's
+  // user-choice flow. Play builds never request this route.
+  app.get('/payment/razorpay/direct-config', requireAuth, (req, res) => {
+    res.json({ enabled: directRazorpayEnabled() });
   });
 
   // Existing subscriptions keep their original plan.
@@ -45,8 +65,7 @@ function registerPaymentRoutes(app, {
     for (let skip = 0; ; skip += 100) {
       const page = await razorpay.plans.all({ count: 100, skip });
       const items = page.items || [];
-      match = items.find(p => p.item?.amount === amount && p.item?.currency === 'INR' &&
-        p.item?.name === name && p.period === period && p.interval === 1);
+      match = items.find(p => matchesPlan(p, period));
       if (match || items.length < 100) break;
     }
     const plan = match || await razorpay.plans.create({
@@ -112,91 +131,100 @@ function registerPaymentRoutes(app, {
       const planType = req.body.plan_type || 'monthly';
       if (!['monthly', 'yearly'].includes(planType)) return res.status(400).json({ error: 'Invalid plan' });
       const token = req.body.external_transaction_token;
-      let choiceId = null;
-      if (token) {
-        if (!choiceEnabled()) return res.status(503).json({ error: 'Alternative billing unavailable' });
-        choiceId = await external.prepare(id.uid, token, planType);
-      } else if (process.env.RAZORPAY_DIRECT_ENABLED !== 'true') {
+      if (token && !choiceEnabled()) return res.status(503).json({ error: 'Alternative billing unavailable' });
+      if (!token && !directRazorpayEnabled()) {
         return res.status(403).json({ error: 'Use the Google Play billing choice flow' });
       }
-      const planId = await getPlanId(planType);
-
-      // Attach a Razorpay customer so the hosted payment page prefills the
-      // user's email (and mobile when we have one) instead of asking for them
-      // — the user already logged in with their email, so it should never be
-      // re-typed. Best-effort: a customer failure never blocks the payment;
-      // without a customer the page simply asks for the details as before.
-      let customerId;
-      try {
-        const customerPayload = {
-          name: (name && name.trim()) || 'MacroSnap User',
-          fail_existing: 0, // reuse the existing customer for repeat subscribers
-        };
-        if (email && email.trim()) customerPayload.email = email.trim();
-        const contact = normalizeContact(phone);
-        if (contact) customerPayload.contact = contact;
-        if (customerPayload.email || customerPayload.contact) {
-          const customer = await razorpay.customers.create(customerPayload);
-          customerId = customer.id;
+      const result = await withSubscriptionCreation(firestore, razorpay, id.uid, async (attempt) => {
+        // Recheck while holding the shared checkout reservation.
+        if ((await entitlementsFor(id)).subscribed) throw new CheckoutBusy();
+        let choiceId = null;
+        if (token) {
+          choiceId = await external.prepare(id.uid, token, planType);
         }
-      } catch (e) {
-        console.error('Customer prefill failed (continuing without it):', e.message);
-      }
+        const planId = await getPlanId(planType);
 
-      const subscription = await razorpay.subscriptions.create({
-        plan_id: planId,
-        // Razorpay stops charging after total_count cycles, so 12 silently
-        // ended Pro (and the billing) one year after signup. 100 is Razorpay's
-        // own maximum — effectively open-ended — and the webhook still reacts to
-        // `halted`/`cancelled`, so a failed card ends the subscription properly.
-        total_count: 100,
-        customer_notify: 1,
-        ...(customerId ? { customer_id: customerId } : {}),
-        // NOTE: do NOT pass an inline `customer` block here — Razorpay's
-        // Subscriptions API rejects it ("customer is/are not required and
-        // should not be sent"). Attach a pre-created customer via `customer_id`
-        // instead (verified live) so the hosted page prefills the user's
-        // email/contact. The phone travels in `notes` so webhooks can still
-        // map the subscription back to the user.
-        notes: { phone, ...(choiceId ? { play_choice_id: choiceId } : {}) },
-      });
+        // Attach a Razorpay customer so the hosted payment page prefills the
+        // user's email (and mobile when we have one) instead of asking for them
+        // — the user already logged in with their email, so it should never be
+        // re-typed. Best-effort: a customer failure never blocks the payment;
+        // without a customer the page simply asks for the details as before.
+        let customerId;
+        try {
+          const customerPayload = {
+            name: (name && name.trim()) || 'MacroSnap User',
+            fail_existing: 0, // reuse the existing customer for repeat subscribers
+          };
+          if (email && email.trim()) customerPayload.email = email.trim();
+          const contact = normalizeContact(phone);
+          if (contact) customerPayload.contact = contact;
+          if (customerPayload.email || customerPayload.contact) {
+            const customer = await razorpay.customers.create(customerPayload);
+            customerId = customer.id;
+          }
+        } catch (e) {
+          console.error('Customer prefill failed (continuing without it):', e.message);
+        }
 
-      if (choiceId) await external.attach(choiceId, subscription.id);
+        await attempt.start();
+        const subscription = await razorpay.subscriptions.create({
+          plan_id: planId,
+          // Razorpay stops charging after total_count cycles, so 12 silently
+          // ended Pro (and the billing) one year after signup. 100 is Razorpay's
+          // own maximum — effectively open-ended — and the webhook still reacts to
+          // `halted`/`cancelled`, so a failed card ends the subscription properly.
+          total_count: 100,
+          customer_notify: 1,
+          ...(customerId ? { customer_id: customerId } : {}),
+          // NOTE: do NOT pass an inline `customer` block here — Razorpay's
+          // Subscriptions API rejects it ("customer is/are not required and
+          // should not be sent"). Attach a pre-created customer via `customer_id`
+          // instead (verified live) so the hosted page prefills the user's
+          // email/contact. The phone travels in `notes` so webhooks can still
+          // map the subscription back to the user.
+          notes: { phone, checkout_attempt: attempt.id, ...(choiceId ? { play_choice_id: choiceId } : {}) },
+        });
+        await attempt.created(subscription.id);
 
-      // Track the subscription → user mapping so webhooks can find the user.
-      // Write BOTH Postgres (legacy) and Firestore — the Firestore-only
-      // deployment has no Postgres, and the webhook falls back to Firestore.
-      await dbq(
-        `INSERT INTO subscriptions (id, phone, status) VALUES ($1, $2, $3)
-         ON CONFLICT (id) DO UPDATE SET phone = EXCLUDED.phone, status = EXCLUDED.status`,
-        [subscription.id, phone, subscription.status || 'created']
-      );
-      try {
-        // The token's uid first: resolveUid(phone) is a lookup that misses for an
-        // email identity (or a number Firebase does not hold), and this mapping
-        // is what /payment/verify trusts to decide who owns the payment.
-        const fUid = id.uid || (await firestore.resolveUid(phone));
-        await firestore.set(
-          'subscriptions/' + subscription.id,
-          {
-            uid: fUid || null,
-            identifier: phone,
-            phone: phone,
-            status: subscription.status || 'created',
-            updatedAt: new Date(),
-          },
-          { merge: true }
+        if (choiceId) await external.attach(choiceId, subscription.id);
+
+        // Track the subscription → user mapping so webhooks can find the user.
+        // Write BOTH Postgres (legacy) and Firestore — the Firestore-only
+        // deployment has no Postgres, and the webhook falls back to Firestore.
+        await dbq(
+          `INSERT INTO subscriptions (id, phone, status) VALUES ($1, $2, $3)
+           ON CONFLICT (id) DO UPDATE SET phone = EXCLUDED.phone, status = EXCLUDED.status`,
+          [subscription.id, phone, subscription.status || 'created']
         );
-      } catch (_) {}
+        try {
+          // The token's uid first: resolveUid(phone) is a lookup that misses for an
+          // email identity (or a number Firebase does not hold), and this mapping
+          // is what /payment/verify trusts to decide who owns the payment.
+          const fUid = id.uid || (await firestore.resolveUid(phone));
+          await firestore.set(
+            'subscriptions/' + subscription.id,
+            {
+              uid: fUid || null,
+              identifier: phone,
+              phone: phone,
+              status: subscription.status || 'created',
+              updatedAt: new Date(),
+            },
+            { merge: true }
+          );
+        } catch (_) {}
 
-      res.json({
-        subscription_id: subscription.id,
-        amount: planType === 'yearly' ? 99900 : 9900,
-        currency: 'INR',
-        intro_offer: false,
-        razorpay_key: process.env.RAZORPAY_KEY_ID,
+        return {
+          subscription_id: subscription.id,
+          amount: planType === 'yearly' ? 99900 : 9900,
+          currency: 'INR',
+          intro_offer: false,
+          razorpay_key: process.env.RAZORPAY_KEY_ID,
+        };
       });
+      return res.json(result);
     } catch (e) {
+      if (e instanceof CheckoutBusy) return res.status(409).json({ error: e.code, message: e.message });
       return sendFailure(req, res, e);
     }
   });
@@ -500,9 +528,14 @@ function registerPaymentRoutes(app, {
         }
       }
       const eventAt = Number(event?.created_at) || 0;
-      const sub = event?.payload?.subscription?.entity;
+      let sub = event?.payload?.subscription?.entity;
       let payment = event?.payload?.payment?.entity;
       const subscriptionId = sub?.id || payment?.subscription_id;
+      // Payment-only webhooks can omit the subscription entity and its
+      // billing-choice note. Fetch it before acknowledging the charge.
+      if (!sub && /^sub_[A-Za-z0-9]+$/.test(subscriptionId || '') && payment?.status === 'captured') {
+        sub = await razorpay.subscriptions.fetch(subscriptionId);
+      }
       // Razorpay may authenticate the subscription before its first payment
       // appears as captured, or omit the payment entirely in this event.
       if (eventType === 'subscription.authenticated' &&
@@ -834,4 +867,4 @@ function registerPaymentRoutes(app, {
   app.get('/payment/status/:phone', requireAuth, paymentStatusHandler);
 }
 
-module.exports = { registerPaymentRoutes };
+module.exports = { registerPaymentRoutes, matchesPlan };

@@ -1,6 +1,7 @@
 'use strict';
 
 const { GoogleAuth } = require('google-auth-library');
+const crypto = require('crypto');
 
 // Alternative billing is opt-in. A deployment must finish Play enrollment,
 // configure tax treatment and schedule the retry endpoint before enabling it.
@@ -102,6 +103,19 @@ function createExternalBilling(firestore, send) {
       tx.set(entry, { externalId, subscriptionId, initial, body, state: 'pending', createdAt: new Date() });
       if (initial) tx.set(choiceRef, { initialPaymentId: payment.id }, { merge: true });
     });
+    // A refund may have arrived before its charge. Wake it even if the
+    // scheduled reconciler previously classified it as unmatched.
+    const refunds = await store.collection('playExternalReports').where('paymentId', '==', payment.id).get();
+    for (const refundDoc of refunds.docs) {
+      if (!['waiting_original', 'unmatched'].includes(refundDoc.data().state)) continue;
+      const ref = store.collection('playExternalReports').doc(refundDoc.id);
+      await store.runTransaction(async tx => {
+        const current = await tx.get(ref);
+        if (current.exists && ['waiting_original', 'unmatched'].includes(current.data().state)) {
+          tx.set(ref, { state: 'pending' }, { merge: true });
+        }
+      });
+    }
   }
   async function refund(paymentId, refundData) {
     if (!firestore.isEnabled()) return;
@@ -110,61 +124,143 @@ function createExternalBilling(firestore, send) {
         !Number.isSafeInteger(refundData.amount) || refundData.amount <= 0 ||
         !Number.isFinite(Number(refundData.created_at)) || Number(refundData.created_at) <= 0) return;
     const store = db();
-    const original = await store.collection('playExternalReports').doc(paymentId).get();
-    if (!original.exists) return;
-    const data = original.data();
+    const originalRef = store.collection('playExternalReports').doc(paymentId);
+    const refundRef = store.collection('playExternalReports').doc(refundData.id);
+    // Keep the webhook even if the captured-payment webhook has not arrived.
+    // Reading both documents in a transaction also covers concurrent delivery.
+    await store.runTransaction(async tx => {
+      const original = await tx.get(originalRef);
+      const existing = await tx.get(refundRef);
+      if (existing.exists) return;
+      tx.set(refundRef, {
+        kind: 'refund', paymentId,
+        refundData: { id: refundData.id, amount: refundData.amount, created_at: refundData.created_at },
+        state: original.exists ? 'pending' : 'waiting_original', createdAt: new Date(),
+      });
+    });
+  }
+  function refundBody(data, refundData) {
     const total = Number(data.body.originalPreTaxAmount.priceMicros) + Number(data.body.originalTaxAmount.priceMicros);
     const refunded = refundData.amount * 10000;
     if (refunded > total) throw new Error('Invalid refund amount');
     const preTax = Math.round(refunded * Number(data.body.originalPreTaxAmount.priceMicros) / total);
-    const body = {
+    return {
       refundTime: new Date(Number(refundData.created_at) * 1000).toISOString(),
       ...(refunded === total ? { fullRefund: {} } : {
         partialRefund: { refundId: refundData.id, refundPreTaxAmount: { currency: 'INR', priceMicros: String(preTax) } },
       }),
     };
-    await store.collection('playExternalReports').doc(refundData.id).create({
-      kind: 'refund', externalId: data.externalId, paymentId, body, state: 'pending', createdAt: new Date(),
-    }).catch(e => { if (e.code !== 6 && e.code !== 'already-exists') throw e; });
   }
   async function deliver(id) {
     const store = db();
-    const doc = await store.collection('playExternalReports').doc(id).get();
-    if (!doc.exists || doc.data().state === 'reported') return;
-    const data = doc.data();
-    if (data.kind === 'refund') {
-      const original = await store.collection('playExternalReports').doc(data.paymentId).get();
-      if (!original.exists || original.data().state !== 'reported') throw new Error('Original report pending');
-      await publish('/' + encodeURIComponent(data.externalId) + ':refund', data.body);
-    } else {
-      if (!data.initial) {
-        const choices = await store.collection('playExternalChoices').where('subscriptionId', '==', data.subscriptionId).limit(1).get();
-        const firstId = choices.docs[0]?.data().initialPaymentId;
-        const first = firstId && await store.collection('playExternalReports').doc(firstId).get();
-        if (!first || !first.exists || first.data().state !== 'reported') throw new Error('Initial report pending');
+    const ref = store.collection('playExternalReports').doc(id);
+    const owner = crypto.randomUUID();
+    const data = await store.runTransaction(async tx => {
+      const doc = await tx.get(ref);
+      if (!doc.exists || doc.data().state === 'reported') return null;
+      const row = doc.data();
+      if (row.leaseUntil > Date.now()) throw new Error('Report delivery in progress');
+      tx.set(ref, { owner, leaseUntil: Date.now() + 90000 }, { merge: true });
+      return row;
+    });
+    if (!data) return;
+    try {
+      if (data.kind === 'refund') {
+        const original = await store.collection('playExternalReports').doc(data.paymentId).get();
+        if (!original.exists || original.data().state !== 'reported') throw new Error('Original report pending');
+        const source = original.data();
+        await publish('/' + encodeURIComponent(source.externalId) + ':refund', data.body || refundBody(source, data.refundData));
+      } else {
+        if (!data.initial) {
+          const choices = await store.collection('playExternalChoices').where('subscriptionId', '==', data.subscriptionId).limit(1).get();
+          const firstId = choices.docs[0]?.data().initialPaymentId;
+          const first = firstId && await store.collection('playExternalReports').doc(firstId).get();
+          if (!first || !first.exists || first.data().state !== 'reported') throw new Error('Initial report pending');
+        }
+        await publish('?externalTransactionId=' + encodeURIComponent(data.externalId), data.body);
       }
-      await publish('?externalTransactionId=' + encodeURIComponent(data.externalId), data.body);
+      await finish({ state: 'reported', reportedAt: new Date() });
+    } catch (e) {
+      await finish({});
+      throw e;
     }
-    await doc.ref.set({ state: 'reported', reportedAt: new Date() }, { merge: true });
+    async function finish(fields) {
+      await store.runTransaction(async tx => {
+        const current = await tx.get(ref);
+        if (current.exists && current.data().owner === owner) {
+          tx.set(ref, { ...fields, owner: null, leaseUntil: 0 }, { merge: true });
+        }
+      });
+    }
   }
   async function flush() {
     const store = db();
-    const pending = await store.collection('playExternalReports').where('state', '==', 'pending').limit(20).get();
-    // Report initial purchases before their renewals, including across retries.
-    const docs = [...pending.docs].sort((a, b) => Number(b.data().initial) - Number(a.data().initial));
+    const stateRef = store.collection('playExternalQueueState').doc('retry');
+    const owner = crypto.randomUUID();
+    const cursors = await store.runTransaction(async tx => {
+      const snap = await tx.get(stateRef);
+      const row = snap.exists ? snap.data() : {};
+      if (row.leaseUntil > Date.now()) return null;
+      tx.set(stateRef, { owner, leaseUntil: Date.now() + 120000,
+        nextState: row.nextState === 'waiting_original' ? 'pending' : 'waiting_original' }, { merge: true });
+      return row;
+    });
+    if (!cursors) return { attempted: 0, failed: 0, busy: true };
+    const deadline = Date.now() + 45000;
+    let attempted = 0;
     let failed = 0;
-    for (const doc of docs) {
-      try {
-        await deliver(doc.id);
-      } catch (_) { failed++; }
+    try {
+      const states = cursors.nextState === 'waiting_original' ? ['waiting_original', 'pending'] : ['pending', 'waiting_original'];
+      for (const state of states) {
+        if (Date.now() >= deadline) break;
+        let query = store.collection('playExternalReports').where('state', '==', state).orderBy('__name__');
+        if (cursors[state]) query = query.startAfter(cursors[state]);
+        const page = await query.limit(10).get();
+        let cursor = cursors[state] || null;
+        for (const doc of page.docs) {
+          if (Date.now() >= deadline) break;
+          if (state === 'waiting_original') {
+            const original = await store.collection('playExternalReports').doc(doc.data().paymentId).get();
+            if (!original.exists) {
+              // Unrelated Razorpay refunds can arrive on the same webhook.
+              // Retain their minimal record for reconciliation without polling forever.
+              const created = doc.data().createdAt;
+              const at = created?.toMillis ? created.toMillis() : Number(created);
+              if (Number.isFinite(at) && Date.now() - at > 30 * 86400000) {
+                const ref = store.collection('playExternalReports').doc(doc.id);
+                await store.runTransaction(async tx => {
+                  const current = await tx.get(ref);
+                  if (current.exists && current.data().state === 'waiting_original') tx.set(ref, { state: 'unmatched' }, { merge: true });
+                });
+              }
+              attempted++;
+              cursor = doc.id;
+              continue;
+            }
+          }
+          try { await deliver(doc.id); } catch (_) { failed++; }
+          attempted++;
+          cursor = doc.id;
+        }
+        // Wrap after the last page so failed entries get another turn.
+        if (page.docs.length < 10 && (!page.docs.length || cursor === page.docs.at(-1).id)) cursor = null;
+        await store.runTransaction(async tx => {
+          const snap = await tx.get(stateRef);
+          if (snap.data().owner === owner) tx.set(stateRef, { [state]: cursor }, { merge: true });
+        });
+      }
+    } finally {
+      await store.runTransaction(async tx => {
+        const snap = await tx.get(stateRef);
+        if (snap.exists && snap.data().owner === owner) tx.set(stateRef, { owner: null, leaseUntil: 0 }, { merge: true });
+      });
     }
-    return { attempted: docs.length, failed };
+    return { attempted, failed };
   }
   function register(app) {
     app.get('/cron/play-external-billing', async (req, res) => {
       const secret = process.env.CRON_SECRET;
       const supplied = req.get('Authorization') || '';
-      const crypto = require('crypto');
       const a = Buffer.from(secret ? 'Bearer ' + secret : '');
       const b = Buffer.from(supplied);
       if (!secret || a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(403);
@@ -173,7 +269,6 @@ function createExternalBilling(firestore, send) {
     app.post('/payment/google-play/external/retry', async (req, res) => {
       const secret = process.env.PLAY_EXTERNAL_RETRY_SECRET;
       const supplied = (req.get('Authorization') || '').replace(/^Bearer /, '');
-      const crypto = require('crypto');
       const a = Buffer.from(secret || '');
       const b = Buffer.from(supplied);
       if (!secret || a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(403);

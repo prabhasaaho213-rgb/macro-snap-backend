@@ -14,6 +14,7 @@ const Module = require('node:module');
 const fsDocs = {}; // collection -> docId -> data
 const fsSets = []; // every firestore.set(path, data, opts) call
 const uidMap = {}; // identifier -> uid
+let transactionTail = Promise.resolve();
 const firestoreStub = {
   init: () => true,
   isEnabled: () => true,
@@ -37,8 +38,22 @@ const firestoreStub = {
     return true;
   },
   getDb: () => ({
+    runTransaction: fn => {
+      const result = transactionTail.then(async () => {
+        const writes = [];
+        const value = await fn({ get: ref => ref.get(), set: (ref, data, opts) => writes.push(() => ref.write(data, opts)) });
+        for (const write of writes) write();
+        return value;
+      });
+      transactionTail = result.catch(() => {});
+      return result;
+    },
     collection: (name) => ({
       doc: (id) => ({
+        write: (data, opts) => {
+          fsDocs[name] = fsDocs[name] || {};
+          fsDocs[name][id] = opts?.merge ? { ...fsDocs[name][id], ...data } : data;
+        },
         get: async () => {
           const d = (fsDocs[name] || {})[id];
           return { exists: !!d, data: () => d || {} };
@@ -59,6 +74,7 @@ const firestoreStub = {
 
 // ── Razorpay fake ───────────────────────────────────────────────────────
 const razorpayState = {
+  created: new Map(),
   lastCreate: null,
   lastCustomer: null,
   subscriptionsCreate: null,
@@ -85,13 +101,18 @@ class RazorpayStub {
       fetch: async (id) =>
         razorpayState.subscriptionsFetch
           ? razorpayState.subscriptionsFetch(id)
-          : { id, status: 'active', notes: {} },
+          : razorpayState.created.get(id) || { id, status: 'active', notes: {} },
+      cancel: async id => {
+        const sub = { ...razorpayState.created.get(id), id, status: 'cancelled' };
+        razorpayState.created.set(id, sub);
+        return sub;
+      },
       create: async (payload) => {
         razorpayState.lastCreate = payload;
-        if (razorpayState.subscriptionsCreate) {
-          return razorpayState.subscriptionsCreate(payload);
-        }
-        return { id: 'sub_test_1', status: 'created' };
+        const sub = razorpayState.subscriptionsCreate ? await razorpayState.subscriptionsCreate(payload) :
+          { id: 'sub_test_1', status: 'created' };
+        razorpayState.created.set(sub.id, sub);
+        return sub;
       },
     };
     this.payments = {
@@ -162,6 +183,7 @@ delete process.env.DATABASE_URL;
 const app = require('../server.js');
 const webhook = routes.post['/payment/webhook'];
 const createSubscription = routes.post['/payment/create-subscription'];
+const directConfig = routes.get['/payment/razorpay/direct-config'];
 const verify = routes.post['/payment/verify'];
 const subscriptionStatus = routes.get['/subscription/status'];
 const userProfile = routes.get['/user/profile'];
@@ -172,12 +194,14 @@ assert.ok(paymentStatus, '/me/payment/status must be registered');
 
 assert.ok(webhook, '/payment/webhook handler must be registered');
 assert.ok(createSubscription, '/payment/create-subscription must be registered');
+assert.ok(directConfig, '/payment/razorpay/direct-config must be registered');
 assert.ok(verify, '/payment/verify must be registered');
 assert.ok(subscriptionStatus, '/subscription/status must be registered');
 assert.ok(app, 'server.js must export the app');
 
 // ── helpers ─────────────────────────────────────────────────────────────
 function resetState() {
+  razorpayState.created.clear();
   for (const k of Object.keys(fsDocs)) delete fsDocs[k];
   fsSets.length = 0;
   for (const k of Object.keys(uidMap)) delete uidMap[k];
@@ -474,6 +498,72 @@ test('webhook: non-state events are logged as ignored', async () => {
 });
 
 // ── create-subscription ─────────────────────────────────────────────────
+test('direct Razorpay is available only when the separate channel is enabled', async () => {
+  const previous = process.env.RAZORPAY_DIRECT_ENABLED;
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousKey = process.env.RAZORPAY_KEY_ID;
+  try {
+    process.env.RAZORPAY_DIRECT_ENABLED = 'true';
+    const ready = makeRes();
+    directConfig(makeReq({}, { as: 'buyer@example.com' }), ready);
+    assert.deepEqual(ready.body, { enabled: true });
+
+    process.env.RAZORPAY_DIRECT_ENABLED = 'false';
+    const blocked = makeRes();
+    directConfig(makeReq({}, { as: 'buyer@example.com' }), blocked);
+    assert.deepEqual(blocked.body, { enabled: false });
+    const purchase = makeRes();
+    await createSubscription(makeReq({ plan_type: 'monthly' }, { as: 'buyer@example.com' }), purchase);
+    assert.equal(purchase.statusCode, 403);
+    assert.equal(razorpayState.lastCreate, null);
+
+    process.env.RAZORPAY_DIRECT_ENABLED = 'true';
+    process.env.NODE_ENV = 'production';
+    const testKeyBlocked = makeRes();
+    directConfig(makeReq({}, { as: 'buyer@example.com' }), testKeyBlocked);
+    assert.deepEqual(testKeyBlocked.body, { enabled: false });
+
+    process.env.RAZORPAY_KEY_ID = 'rzp_live_example';
+    const liveReady = makeRes();
+    directConfig(makeReq({}, { as: 'buyer@example.com' }), liveReady);
+    assert.deepEqual(liveReady.body, { enabled: true });
+  } finally {
+    if (previous === undefined) delete process.env.RAZORPAY_DIRECT_ENABLED;
+    else process.env.RAZORPAY_DIRECT_ENABLED = previous;
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousKey === undefined) delete process.env.RAZORPAY_KEY_ID;
+    else process.env.RAZORPAY_KEY_ID = previousKey;
+  }
+});
+
+test('create-subscription: concurrent requests share one checkout reservation', async () => {
+  let release;
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  razorpayState.subscriptionsCreate = async () => {
+    calls++;
+    entered();
+    await hold;
+    return { id: 'sub_concurrent', status: 'created' };
+  };
+  const first = makeRes();
+  const second = makeRes();
+  const request = () => makeReq({ plan_type: 'monthly' }, { as: 'parallel@example.com' });
+  const pending = createSubscription(request(), first);
+  await started;
+  try {
+    await createSubscription(request(), second);
+    assert.equal(second.statusCode, 409);
+    assert.equal(second.body.error, 'checkout_pending');
+  } finally { release(); }
+  await pending;
+  assert.equal(first.statusCode, 200);
+  assert.equal(calls, 1);
+});
+
 test('create-subscription: the TOKEN identity is used — a client-sent phone/email is ignored', async () => {
   uidMap['spandana@example.com'] = 'uid_email';
   const res = makeRes();

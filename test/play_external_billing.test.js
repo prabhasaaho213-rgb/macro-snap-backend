@@ -52,13 +52,18 @@ test('captured charges and refunds remain queued until reported in order', async
           };
           return ref;
         },
-        where: (field, _op, value) => ({
-          limit: () => ({
-            get: async () => ({ docs: [...rows.entries()]
+        where: (field, _op, value) => {
+          function query(after = null, count = Infinity) {
+            const get = async () => ({ docs: [...rows.entries()]
               .filter(([key, row]) => key.startsWith(name + '/') && row[field] === value)
-              .map(([key, row]) => ({ id: key.split('/')[1], data: () => row })) }),
-          }),
-        }),
+              .map(([key, row]) => ({ id: key.split('/')[1], data: () => row }))
+              .sort((a, b) => a.id.localeCompare(b.id))
+              .filter(doc => after === null || doc.id.localeCompare(after) > 0).slice(0, count) });
+            return { get, orderBy: () => query(after, count), startAfter: id => query(id, count),
+              limit: n => query(after, n) };
+          }
+          return query();
+        },
       }),
       runTransaction: async fn => fn({
         get: ref => ref.get(),
@@ -74,7 +79,11 @@ test('captured charges and refunds remain queued until reported in order', async
     const choice = await billing.prepare('uid', 'external-token-123456', 'monthly');
     await billing.attach(choice, 'sub_ABC');
     const payment = { id: 'pay_ABC', status: 'captured', currency: 'INR', amount: 9900, created_at: 1700000000 };
+    await billing.refund('pay_ABC', { id: 'rfnd_ABC', amount: 9900, created_at: 1700000200 });
+    assert.equal(rows.get('playExternalReports/rfnd_ABC').state, 'waiting_original');
+    await assert.rejects(() => billing.deliver('rfnd_ABC'), /Original report pending/);
     await billing.record(choice, 'sub_ABC', payment);
+    assert.equal(rows.get('playExternalReports/rfnd_ABC').state, 'pending');
     await billing.record(choice, 'sub_ABC', payment);
     await billing.record(choice, 'sub_ABC', { ...payment, id: 'pay_DEF', created_at: 1700000100 });
     await assert.rejects(() => billing.deliver('pay_DEF'), /Initial report pending/);
@@ -86,6 +95,14 @@ test('captured charges and refunds remain queued until reported in order', async
     assert.equal(sent[0].body.recurringTransaction.externalTransactionToken, 'external-token-123456');
     assert.equal(sent[1].body.recurringTransaction.initialExternalTransactionId, 'sub_ABC');
     assert.deepEqual(sent[2].body.fullRefund, {});
+    // Permanently failing entries must not prevent later pages being tried.
+    for (let i = 0; i < 25; i++) {
+      rows.set('playExternalReports/pay_BAD' + String(i).padStart(2, '0'),
+        { state: 'pending', initial: false, subscriptionId: 'sub_missing', body: {} });
+    }
+    rows.set('playExternalReports/pay_ZZZ', { state: 'pending', initial: true, externalId: 'sub_ZZZ', body: {} });
+    for (let i = 0; i < 8; i++) await billing.flush();
+    assert.equal(rows.get('playExternalReports/pay_ZZZ').state, 'reported');
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;

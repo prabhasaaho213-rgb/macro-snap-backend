@@ -26,5 +26,9 @@ Before enabling:
    payments, renewals, cancellations and refunds with license testers.
 
 RAZORPAY_DIRECT_ENABLED is only for a separately distributed non-Play
-checkout. Leave it false for Play distribution. The current Play app offers
-Razorpay through the Google choice flow.
+checkout. The Play app offers Razorpay only through the Google choice flow.
+
+The GitHub APK is built with `MACROSNAP_GITHUB_DIRECT_BILLING=true`; its
+checkout calls `/payment/razorpay/direct-config` before offering Razorpay.
+Set `RAZORPAY_DIRECT_ENABLED=true` only for that separate APK channel. The
+Play AAB is built without the flag and never offers direct Razorpay checkout.
