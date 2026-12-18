@@ -91,8 +91,11 @@ Module._load = origLoad;
 assert.ok(server);
 
 function makeRes() {
-  const res = { statusCode: 200 };
-  res.set = () => res;
+  const res = { statusCode: 200, headers: {} };
+  res.set = (name, value) => {
+    res.headers[name] = value;
+    return res;
+  };
   res.type = () => res;
   res.status = (c) => {
     res.statusCode = c;
@@ -179,6 +182,9 @@ test('an Android invite hands off to the app, store only as the fallback', () =>
   assert.match(res.sent, /S\.browser_fallback_url=https%3A%2F%2Fplay\.google\.com/);
   // The store link still carries the invite, so an install from here joins.
   assert.match(res.sent, /referrer=join_code%3DABC123/);
+  const nonce = res.headers['Content-Security-Policy'].match(/script-src 'nonce-([^']+)'/)[1];
+  assert.ok(res.sent.includes(`<script nonce="${nonce}">`));
+  assert.doesNotMatch(res.headers['Content-Security-Policy'], /script-src 'unsafe-inline'/);
 });
 
 test('a phone that is not Android gets the code to type in', () => {

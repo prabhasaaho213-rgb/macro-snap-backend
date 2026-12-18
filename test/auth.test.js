@@ -48,14 +48,31 @@ const firestoreStub = {
         _col: name,
         _id: id,
       }),
-      where: () => ({
-        get: async () => ({ empty: true, docs: [] }),
+      where: (field, operator, value) => ({
+        get: async () => {
+          const docs = name === 'meals' && field === 'uid' && operator === '=='
+            ? Object.entries(fsDocs.meals || {})
+              .filter(([, data]) => data.uid === value)
+              .map(([id]) => ({ ref: { _col: 'meals', _id: id } }))
+            : [];
+          return { empty: docs.length === 0, docs };
+        },
       }),
     }),
     collectionGroup: () => ({
       where: () => ({ get: async () => ({ empty: true, docs: [] }) }),
     }),
-    batch: () => ({ delete: () => {}, commit: async () => {} }),
+    batch: () => {
+      const operations = [];
+      return {
+        delete: (ref) => operations.push(() => { delete fsDocs[ref._col]?.[ref._id]; }),
+        set: (ref, data) => operations.push(() => {
+          fsDocs[ref._col] = fsDocs[ref._col] || {};
+          fsDocs[ref._col][ref._id] = data;
+        }),
+        commit: async () => { operations.forEach((operation) => operation()); },
+      };
+    },
     // Single-doc transaction, matching how /analyze and shared rate limits
     // read -> decide -> write against the same in-memory doc.
     runTransaction: async (fn) => {
@@ -322,6 +339,27 @@ test('auth: a valid token passes and identifies the caller', async () => {
   await callRoute('get', '/me/entitlements', makeReq({}, 'token-a'), res);
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.scans_limit, 0);
+});
+
+test('legacy single-meal sync preserves other meals; bulk sync replaces them', async () => {
+  fsDocs.meals = {
+    'uidA:older': { uid: 'uidA', mealId: 'older', name: 'Older meal' },
+  };
+  const single = makeRes();
+  await callRoute('post', '/meals/sync', makeReq({
+    body: { meal: { id: 'newer', date: '2026-12-18', name: 'Newer meal' } },
+  }, 'token-a'), single);
+  assert.equal(single.statusCode, 200);
+  assert.ok(fsDocs.meals['uidA:older'], 'single upload must not delete older meals');
+  assert.equal(fsDocs.meals['uidA:newer'].name, 'Newer meal');
+
+  const bulk = makeRes();
+  await callRoute('post', '/meals/sync', makeReq({
+    body: { meals: [{ id: 'newer', date: '2026-12-18', name: 'Newer meal' }] },
+  }, 'token-a'), bulk);
+  assert.equal(bulk.statusCode, 200);
+  assert.equal(fsDocs.meals['uidA:older'], undefined);
+  assert.equal(fsDocs.meals['uidA:newer'].name, 'Newer meal');
 });
 
 test('auth: the unprotected endpoints stay unprotected', () => {

@@ -234,7 +234,7 @@ function registerPaymentRoutes(app, {
   // subscription flow. Signature format differs:
   //   order:        HMAC(order_id|payment_id)
   //   subscription: HMAC(subscription_id|payment_id)
-  app.post('/payment/verify', requireAuth, async (req, res) => {
+  app.post('/payment/verify', requireAuth, rateLimit('/payment/verify'), async (req, res) => {
     try {
       const {
         razorpay_order_id,

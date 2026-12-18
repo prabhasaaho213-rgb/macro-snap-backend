@@ -29,9 +29,8 @@ const app = express();
 // and none of it can break a JSON client.
 app.use(
   helmet({
-    // The API returns JSON (and image bytes) and never a document, so a CSP
-    // would be a promise about responses that never exist. Framing stays DENY
-    // rather than helmet's looser SAMEORIGIN default.
+    // The API is JSON except for /join/:code, which sets a nonce-based CSP
+    // below. Framing stays DENY rather than helmet's SAMEORIGIN default.
     contentSecurityPolicy: false,
     crossOriginResourcePolicy: { policy: 'cross-origin' },
     frameguard: { action: 'deny' },
@@ -201,6 +200,10 @@ const RATE_WINDOWS = {
   '/analyze/text': 10,
   '/food/barcode': 30,
   '/food/submissions': 10,
+  '/meals/photo': 20,
+  '/meals/sync': 5,
+  '/payment/google-play/account': 5,
+  '/payment/verify': 10,
   '/payment/google-play/verify': 10,
   '/generate-diet-plan': 6,
   // Referral codes are 6 characters from a 32-symbol alphabet. Nothing stopped
@@ -304,10 +307,14 @@ function memoryRateLimitFor(bucketKey, limit) {
 // Express guard for one of the RATE_WINDOWS routes. 429 with Retry-After.
 const SHARED_LIMIT_REQUIRED = new Set([
   '/chat', '/analyze', '/analyze/text', '/generate-diet-plan', '/scan/consume',
+  '/meals/photo',
 ]);
 
 function rateLimit(route) {
   const limit = RATE_WINDOWS[route];
+  if (!Number.isSafeInteger(limit) || limit <= 0) {
+    throw new Error(`Missing rate limit for ${route}`);
+  }
   return async (req, res, next) => {
     const uid = (req.user && req.user.uid) || null;
     const key = uid || (req.ip || 'anon') + ':' + route;
@@ -508,9 +515,18 @@ async function initDB(retries = 5) {
 }
 initDB();
 
-async function prepareImage(buffer, mimetype) {
-  if (mimetype === 'image/jpeg') return buffer;
-  return sharp(buffer).jpeg().toBuffer();
+async function prepareImage(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error('Invalid scan image');
+  }
+  // Dart's multipart client can send application/octet-stream for a valid JPEG.
+  // Never trust the MIME label: decode the bytes, bound their pixel count,
+  // and encode a fresh JPEG so EXIF/location data never reaches Gemini.
+  return sharp(buffer, { limitInputPixels: 24_000_000 })
+    .rotate()
+    .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 85 })
+    .toBuffer();
 }
 
 // Free AI scans per IST day, per verified user. THE SERVER IS THE AUTHORITY:
@@ -586,10 +602,10 @@ async function ensureAdminClaim() {
       const claims = user.customClaims || {};
       if (claims.admin !== true) {
         await admin.auth().setCustomUserClaims(user.uid, { ...claims, admin: true });
-        console.log(`admin claim granted to ${email}`);
+        console.log('admin claim granted');
       }
     } catch (e) {
-      console.warn(`admin claim for ${email} failed: ${e.message}`);
+      console.warn('admin claim update failed:', (e && e.code) || 'unknown');
     }
   }
 }
@@ -1307,7 +1323,13 @@ app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'),
 
     let json;
     try {
-      const jpegBuffer = await prepareImage(req.file.buffer, req.file.mimetype);
+      let jpegBuffer;
+      try {
+        jpegBuffer = await prepareImage(req.file.buffer);
+      } catch (_) {
+        await refundScan();
+        return res.status(400).json({ error: 'not_an_image' });
+      }
       const base64 = jpegBuffer.toString('base64');
 
       const resp = await geminiGenerate(scanRequest(base64, correction), 'scan');
@@ -1943,14 +1965,22 @@ app.get('/meals/:phone', requireAuth, async (req, res) => {
 // not a single `meals/list` or `meals/remove` string anywhere in the app. They
 // date from Phase 1 (f2ff4c5), before that migration. Dead routes are attack
 // surface for nothing in return, so they are gone.
-app.post('/meals/sync', requireAuth, async (req, res) => {
+app.post('/meals/sync', requireAuth, rateLimit('/meals/sync'), async (req, res) => {
   try {
     const { meals, meal } = req.body;
-    const phone = identityOf(req).identifier;
+    const caller = identityOf(req);
+    const phone = caller.identifier;
+    const replaceAll = Array.isArray(meals);
     // The app's single-meal sync posts { phone, meal }; the bulk path posts
     // { phone, meals: [...] }. Accept both so Firestore mirrors real traffic.
-    const mealList = Array.isArray(meals) ? meals : (meal ? [meal] : null);
+    const mealList = replaceAll ? meals : (meal ? [meal] : null);
     if (!phone || !mealList) return res.status(400).json({ error: 'Phone and meals required' });
+    if (mealList.length > 400 || mealList.some((row) =>
+      !row || typeof row !== 'object' || Array.isArray(row) ||
+      !/^[A-Za-z0-9._:-]{1,120}$/.test(String(row.id || '')) ||
+      !row.date || Number.isNaN(Date.parse(row.date)))) {
+      return res.status(400).json({ error: 'Invalid meals' });
+    }
     if (dbAvailable) {
       const client = await pool.connect();
       try {
@@ -1959,12 +1989,21 @@ app.post('/meals/sync', requireAuth, async (req, res) => {
         // dropped connection) left the user's history truncated with no way
         // back. Either the whole sync lands or nothing changes.
         await client.query('BEGIN');
-        await client.query('DELETE FROM meals WHERE phone = $1', [phone]);
+        // A legacy client can post one edited meal. Replacing the entire
+        // history in that case silently erased every other meal in Postgres
+        // and its Firestore mirror.
+        if (replaceAll) await client.query('DELETE FROM meals WHERE phone = $1', [phone]);
         for (const row of mealList) {
           if (!row || typeof row !== 'object') continue;
           await client.query(
             `INSERT INTO meals (id, phone, date, name, category, calories, protein, carbs, fats, fiber, serving)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (id) DO NOTHING`,
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+             ON CONFLICT (id) DO UPDATE SET
+               date = EXCLUDED.date, name = EXCLUDED.name, category = EXCLUDED.category,
+               calories = EXCLUDED.calories, protein = EXCLUDED.protein,
+               carbs = EXCLUDED.carbs, fats = EXCLUDED.fats, fiber = EXCLUDED.fiber,
+               serving = EXCLUDED.serving
+             WHERE meals.phone = EXCLUDED.phone`,
             [row.id, phone, row.date, row.name, row.category, row.calories, row.protein, row.carbs, row.fats, row.fiber, row.serving]
           );
         }
@@ -1977,43 +2016,54 @@ app.post('/meals/sync', requireAuth, async (req, res) => {
       }
     }
 
-    // Firestore mirror: replace the user's meal docs to match Postgres
-    // (best-effort â€” Postgres stays the source of truth in Phase 1).
+    // Mirror legacy meal writes to Firestore, where the current app reads them.
+    // Return a retryable error if the mirror fails.
+    let mirrorOk = false;
     {
-      const fUid = await firestore.resolveUid(phone);
+      const fUid = caller.uid || await firestore.resolveUid(phone);
       if (fUid) {
         try {
-          const col = firestore.getDb().collection('meals');
-          const snap = await col.where('uid', '==', fUid).get();
-          const batch = firestore.getDb().batch();
-          snap.docs.forEach((d) => batch.delete(d.ref));
-          for (const m of mealList) {
-            if (!m || typeof m !== 'object' || !m.id) continue;
-            // The doc id is namespaced by uid. This write goes through the
-            // Admin SDK, which bypasses firestore.rules: a client that sent
-            // another user's meal id would otherwise overwrite a stranger's
-            // meal document, because `uid` in the body is what the rule would
-            // have checked and there is no rule here to check it.
-            batch.set(col.doc(fUid + ':' + m.id), {
-              uid: fUid,
-              mealId: m.id,
-              date: m.date ? new Date(m.date) : new Date(),
-              name: m.name || '',
-              category: m.category || '',
-              calories: m.calories || 0,
-              protein: m.protein || 0,
-              carbs: m.carbs || 0,
-              fats: m.fats || 0,
-              fiber: m.fiber || 0,
-              serving: m.serving || '',
-              createdAt: new Date(),
-            });
+          const db = firestore.getDb();
+          const col = db.collection('meals');
+          if (replaceAll) {
+            const snap = await col.where('uid', '==', fUid).get();
+            // Firestore permits at most 500 writes per commit. Long histories
+            // used to leave Postgres updated while the mirror failed outright.
+            for (let i = 0; i < snap.docs.length; i += 400) {
+              const batch = db.batch();
+              snap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+              await batch.commit();
+            }
           }
-          await batch.commit();
+          for (let i = 0; i < mealList.length; i += 400) {
+            const batch = db.batch();
+            for (const m of mealList.slice(i, i + 400)) {
+              // The doc id is namespaced by uid. Admin SDK writes bypass rules.
+              batch.set(col.doc(fUid + ':' + m.id), {
+                uid: fUid,
+                mealId: m.id,
+                date: new Date(m.date),
+                name: m.name || '',
+                category: m.category || '',
+                calories: m.calories || 0,
+                protein: m.protein || 0,
+                carbs: m.carbs || 0,
+                fats: m.fats || 0,
+                fiber: m.fiber || 0,
+                serving: m.serving || '',
+                createdAt: new Date(),
+              });
+            }
+            await batch.commit();
+          }
+          mirrorOk = true;
         } catch (e) {
           console.error('Firestore meals mirror failed:', e.message);
         }
       }
+    }
+    if (firestore.isEnabled() && !mirrorOk) {
+      return res.status(503).json({ error: 'meal_sync_pending' });
     }
     res.json({ synced: true });
   } catch (e) {
@@ -2089,7 +2139,7 @@ app.post(
       // a backup.
       let jpeg;
       try {
-        jpeg = await sharp(req.file.buffer)
+        jpeg = await sharp(req.file.buffer, { limitInputPixels: 24_000_000 })
           .rotate()
           .resize({
             width: 1280,
@@ -3269,10 +3319,10 @@ app.get('/.well-known/assetlinks.json', (req, res) => {
 // The page an invitee sees when the link is opened anywhere but Android: the
 // store link is useless on an iPhone or a laptop, so show the code itself and
 // let them type it into the app (or send it to an Android phone).
-function joinLandingPage(code) {
+function joinLandingPage(code, nonce) {
   const codeLine = code
     ? `<p class="code" id="code">${code}</p>
-       <button onclick="navigator.clipboard&&navigator.clipboard.writeText('${code}');this.textContent='Copied'">Copy code</button>`
+       <button id="copy-code">Copy code</button>`
     : `<p class="muted">This invite link is incomplete. Ask your friend to share it again.</p>`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -3293,6 +3343,15 @@ a{display:block;margin-top:22px;color:#B9B4C7;font-size:13px}
 ${codeLine}
 <p>Open MacroSnap and enter this code under Friends league to join.</p>
 <a href="${PLAY_STORE_URL}">Get MacroSnap for Android</a>
+<script nonce="${nonce}">
+var copy = document.getElementById('copy-code');
+if (copy) copy.addEventListener('click', function() {
+  var code = document.getElementById('code');
+  if (code && navigator.clipboard) navigator.clipboard.writeText(code.textContent).then(function() {
+    copy.textContent = 'Copied';
+  });
+});
+</script>
 </main></body></html>`;
 }
 
@@ -3306,7 +3365,7 @@ ${codeLine}
 // This used to be a bare 302 to the Play Store, which is what made a tapped
 // invite "open in the browser, then jump to Play" even for someone who already
 // had the app installed.
-function androidJoinPage(code, storeUrl) {
+function androidJoinPage(code, storeUrl, nonce) {
   const intentUrl =
     `intent://join/${code}#Intent;scheme=macrosnap;` +
     `package=com.macrosnap.macro_snap;` +
@@ -3332,7 +3391,7 @@ text-decoration:none}
 <p id="hint">Opening MacroSnapâ€¦</p>
 <a class="btn" href="${intentUrl}">Open MacroSnap</a>
 <a class="btn alt" href="${storeUrl}">Get it on Google Play</a>
-<script>
+<script nonce="${nonce}">
 // One automatic attempt, then the buttons stay for anyone Chrome would not
 // launch into the app (a blocked intent, or no app installed).
 setTimeout(function(){ window.location.href = '${intentUrl}'; }, 60);
@@ -3347,11 +3406,15 @@ setTimeout(function(){
 app.get('/join/:code', (req, res) => {
   const raw = String(req.params.code || '').trim();
   const code = /^[A-Za-z0-9]{6}$/.test(raw) ? raw.toUpperCase() : null;
+  const nonce = crypto.randomBytes(16).toString('base64');
   res.set('Cache-Control', 'no-store');
+  res.set('Content-Security-Policy',
+    `default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; ` +
+    `style-src 'unsafe-inline'; script-src 'nonce-${nonce}'`);
   // A link without a usable code cannot open anything: show the page that
   // explains that, on every platform.
   if (!code) {
-    res.type('html').send(joinLandingPage(null));
+    res.type('html').send(joinLandingPage(null, nonce));
     return;
   }
   // The store link carries the invite as the install referrer, so an install
@@ -3359,7 +3422,7 @@ app.get('/join/:code', (req, res) => {
   const storeUrl = `${PLAY_STORE_URL}&referrer=${encodeURIComponent(`join_code=${code}`)}`;
   const isAndroid = /android/i.test(String(req.headers['user-agent'] || ''));
   res.type('html').send(
-    isAndroid ? androidJoinPage(code, storeUrl) : joinLandingPage(code)
+    isAndroid ? androidJoinPage(code, storeUrl, nonce) : joinLandingPage(code, nonce)
   );
 });
 
@@ -4606,6 +4669,7 @@ if (require.main === module) {
 
 module.exports = app;
 module.exports._rateLimits = RATE_WINDOWS;
+module.exports._prepareImage = prepareImage;
 // Test seam: the shared week scorer (step ceiling behaviour is unit-tested
 // without needing the clock to cooperate).
 module.exports._scoreWeekFacts = scoreWeekFacts;
