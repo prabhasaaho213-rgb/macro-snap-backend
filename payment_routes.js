@@ -50,7 +50,10 @@ function registerPaymentRoutes(app, {
   });
   // The separately distributed GitHub APK can use Razorpay without Play's
   // user-choice flow. Play builds never request this route.
-  app.get('/payment/razorpay/direct-config', requireAuth, (req, res) => {
+  // This reports a boolean only. Subscription creation and verification
+  // still require a verified account. The offer can load while Firebase
+  // restores the signed-in session.
+  app.get('/payment/razorpay/direct-config', (req, res) => {
     res.json({ enabled: directRazorpayEnabled() });
   });
 
