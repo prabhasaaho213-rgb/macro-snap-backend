@@ -53,8 +53,37 @@ function registerPaymentRoutes(app, {
   // This reports a boolean only. Subscription creation and verification
   // still require a verified account. The offer can load while Firebase
   // restores the signed-in session.
-  app.get('/payment/razorpay/direct-config', (req, res) => {
-    res.json({ enabled: directRazorpayEnabled() });
+  let readinessCache;
+  async function checkRazorpayReadiness() {
+    if (!directRazorpayEnabled()) return false;
+    const now = Date.now();
+    if (readinessCache && readinessCache.until > now) return readinessCache.result;
+    // A configured key can still be revoked or paired with the wrong secret.
+    // Check a read-only API call before offering checkout; coalesce concurrent
+    // requests so opening the paywall cannot flood Razorpay.
+    const result = (async () => {
+      let timer;
+      try {
+        await Promise.race([
+          razorpay.plans.all({ count: 1, skip: 0 }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 6000); }),
+        ]);
+        return true;
+      } catch (error) {
+        // Provider errors may contain credentials or customer data. Log only
+        // the HTTP status and a fixed category.
+        const status = Number(error?.statusCode || error?.status || 0);
+        console.error('Razorpay read-only readiness failed', { status: Number.isFinite(status) ? status : 0 });
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    readinessCache = { until: now + 30000, result };
+    return result;
+  }
+  app.get('/payment/razorpay/direct-config', async (req, res) => {
+    res.json({ enabled: await checkRazorpayReadiness() });
   });
 
   // Existing subscriptions keep their original plan.

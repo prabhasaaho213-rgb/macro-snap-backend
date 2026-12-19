@@ -505,12 +505,12 @@ test('direct Razorpay is available only when the separate channel is enabled', a
   try {
     process.env.RAZORPAY_DIRECT_ENABLED = 'true';
     const ready = makeRes();
-    directConfig(makeReq({}, { as: 'buyer@example.com' }), ready);
+    await directConfig(makeReq({}, { as: 'buyer@example.com' }), ready);
     assert.deepEqual(ready.body, { enabled: true });
 
     process.env.RAZORPAY_DIRECT_ENABLED = 'false';
     const blocked = makeRes();
-    directConfig(makeReq({}, { as: 'buyer@example.com' }), blocked);
+    await directConfig(makeReq({}, { as: 'buyer@example.com' }), blocked);
     assert.deepEqual(blocked.body, { enabled: false });
     const purchase = makeRes();
     await createSubscription(makeReq({ plan_type: 'monthly' }, { as: 'buyer@example.com' }), purchase);
@@ -520,12 +520,12 @@ test('direct Razorpay is available only when the separate channel is enabled', a
     process.env.RAZORPAY_DIRECT_ENABLED = 'true';
     process.env.NODE_ENV = 'production';
     const testKeyBlocked = makeRes();
-    directConfig(makeReq({}, { as: 'buyer@example.com' }), testKeyBlocked);
+    await directConfig(makeReq({}, { as: 'buyer@example.com' }), testKeyBlocked);
     assert.deepEqual(testKeyBlocked.body, { enabled: false });
 
     process.env.RAZORPAY_KEY_ID = 'rzp_live_example';
     const liveReady = makeRes();
-    directConfig(makeReq({}, { as: 'buyer@example.com' }), liveReady);
+    await directConfig(makeReq({}, { as: 'buyer@example.com' }), liveReady);
     assert.deepEqual(liveReady.body, { enabled: true });
   } finally {
     if (previous === undefined) delete process.env.RAZORPAY_DIRECT_ENABLED;
