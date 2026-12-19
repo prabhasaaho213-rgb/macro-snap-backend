@@ -134,6 +134,7 @@ function registerPaymentRoutes(app, {
     requireAuth,
     rateLimit('/payment/create-subscription'),
     async (req, res) => {
+    let checkoutStage = 'account';
     try {
       // The subscription is created for the TOKEN's user: a client-sent phone
       // would otherwise let anyone attach a payment to someone else's account.
@@ -174,6 +175,7 @@ function registerPaymentRoutes(app, {
         if (token) {
           choiceId = await external.prepare(id.uid, token, planType);
         }
+        checkoutStage = 'plan';
         const planId = await getPlanId(planType);
 
         // Attach a Razorpay customer so the hosted payment page prefills the
@@ -198,7 +200,9 @@ function registerPaymentRoutes(app, {
           console.error('Customer prefill failed (continuing without it):', e.message);
         }
 
+        checkoutStage = 'reservation';
         await attempt.start();
+        checkoutStage = 'provider_create';
         const subscription = await razorpay.subscriptions.create({
           plan_id: planId,
           // Razorpay stops charging after total_count cycles, so 12 silently
@@ -216,6 +220,7 @@ function registerPaymentRoutes(app, {
           // map the subscription back to the user.
           notes: { phone, checkout_attempt: attempt.id, ...(choiceId ? { play_choice_id: choiceId } : {}) },
         });
+        checkoutStage = 'save';
         await attempt.created(subscription.id);
 
         if (choiceId) await external.attach(choiceId, subscription.id);
@@ -252,12 +257,19 @@ function registerPaymentRoutes(app, {
           currency: 'INR',
           intro_offer: false,
           razorpay_key: process.env.RAZORPAY_KEY_ID,
+          checkout_url: subscription.short_url || null,
         };
       });
       return res.json(result);
     } catch (e) {
       if (e instanceof CheckoutBusy) return res.status(409).json({ error: e.code, message: e.message });
-      return sendFailure(req, res, e);
+      // Never return raw Razorpay errors, which can contain customer data.
+      // Record the failing stage and status so production failures can be traced.
+      const status = Number(e?.statusCode || e?.status || 0);
+      console.error('Razorpay checkout creation failed', {
+        stage: checkoutStage, status: Number.isFinite(status) ? status : 0,
+      });
+      return res.status(500).json({ error: 'checkout_unavailable' });
     }
   });
 

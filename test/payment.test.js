@@ -655,7 +655,7 @@ test('create-subscription: Razorpay rejection → generic 500, internals logged 
   // echoed back — which is the leak this guards against.)
   const logged = [];
   const realError = console.error;
-  console.error = (...args) => { logged.push(args.join(' ')); };
+  console.error = (...args) => { logged.push(JSON.stringify(args)); };
   let res;
   try {
     res = makeRes();
@@ -664,9 +664,9 @@ test('create-subscription: Razorpay rejection → generic 500, internals logged 
     console.error = realError;
   }
   assert.equal(res.statusCode, 500, 'the failure must still surface as a 500');
-  assert.match(res.body.error, /Something went wrong/, 'client sees a generic message');
+  assert.equal(res.body.error, 'checkout_unavailable', 'client receives a safe error code');
   assert.ok(!/max_retries/.test(res.body.error), 'Razorpay internals must NOT reach the client');
-  assert.ok(logged.some((l) => l.includes('max_retries')), 'the real error must be logged server-side');
+  assert.ok(logged.some((l) => l.includes('provider_create')), 'the failing stage is logged server-side');
 });
 
 // Razorpay will happily create a second auto-charging subscription for the
