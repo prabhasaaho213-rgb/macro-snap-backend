@@ -370,6 +370,18 @@ const razorpay =
       })
     : null;
 
+// Log only boolean readiness conditions. Never log payment credentials.
+if (process.env.VERCEL_ENV === 'production') {
+  console.info('Razorpay direct checkout readiness', {
+    enabled: process.env.RAZORPAY_DIRECT_ENABLED === 'true',
+    credentialsPresent: Boolean(razorpay),
+    liveKey: /^rzp_live_/.test(process.env.RAZORPAY_KEY_ID || ''),
+    webhookConfigured: Boolean(process.env.RAZORPAY_WEBHOOK_SECRET),
+    firestoreReady: firestore.isEnabled(),
+    productionMode: process.env.NODE_ENV === 'production',
+  });
+}
+
 app.get('/', (req, res) => res.send('OK'));
 
 // Liveness probe. Deliberately says nothing sensitive â€” no keys, no counts of
