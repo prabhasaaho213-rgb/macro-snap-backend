@@ -69,7 +69,7 @@ async function dashboardSnapshot(firestore, proUntilActive, now = Date.now()) {
   const db = firestore.getDb();
   const [accounts, profiles, payments, subscriptions, playConsole] = await Promise.all([
     listAccounts(firestore.getAdmin().auth()),
-    db.collection('users').select('firstPlayActivityAt', 'lastPlayActivityAt', 'subscribed', 'pro_until', 'subscriptionId').get(),
+    db.collection('users').select('firstPlayActivityAt', 'lastPlayActivityAt', 'subscribed', 'pro_until', 'play_pro_until_at', 'subscriptionId').get(),
     db.collection('payments').where('status', '==', 'approved')
       .select('amount', 'currency', 'transactionRef', 'createdAt').get(),
     db.collection('subscriptions').select('uid', 'identifier', 'phone', 'status', 'createdAt', 'updatedAt').get(),
@@ -94,7 +94,7 @@ async function dashboardSnapshot(firestore, proUntilActive, now = Date.now()) {
     const subscribed = profile?.subscribed === true ||
       (profile?.subscribed !== false && subscription?.uid === account.uid &&
         ['active', 'authenticated', 'pending'].includes(subscription.status));
-    const hasPro = subscribed || proUntilActive(profile?.pro_until);
+    const hasPro = subscribed || proUntilActive(profile?.pro_until) || proUntilActive(profile?.play_pro_until_at);
     if (subscribed) activeSubscribers++;
     if (hasPro) activeProUsers++;
     const lastPlayActivity = millis(profile?.lastPlayActivityAt);

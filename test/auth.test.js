@@ -269,7 +269,6 @@ const PROTECTED = [
   ['post', '/analyze'],
   ['post', '/analyze/text'],
   ['post', '/scan/consume'],
-  ['post', '/payment/google-play/verify'],
   ['get', '/food/barcode/:code'],
   ['post', '/food/submissions'],
   ['post', '/generate-diet-plan'],
@@ -348,35 +347,17 @@ test('auth: a valid token passes and identifies the caller', async () => {
   assert.equal(res.body.scans_limit, 0);
 });
 
-test('auth: checkout rejects unverified email before creating a subscription', async () => {
-  const res = makeRes();
-  await callRoute('post', '/payment/create-subscription', makeReq({}, 'token-unverified'), res);
-  assert.equal(res.statusCode, 403);
-  assert.equal(res.body.error, 'email_not_verified');
-});
-
-test('auth: checkout accepts a stale token only for the same currently verified email', async () => {
+test('auth permits verified legacy accounts and rejects unverified identities', async () => {
   const { requireAuth } = require('../auth');
-  const req = makeReq({}, 'token-unverified');
-  req.path = '/payment/create-subscription';
-  userRecords.uidU = { email: 'unverified@example.com', emailVerified: true, disabled: false };
+  tokenClaims['token-password'] = { uid: 'uidU', email: 'legacy@example.com',
+    email_verified: true, firebase: { sign_in_provider: 'password' } };
+  const res = makeRes();
   let passed = false;
-  await requireAuth(req, makeRes(), () => { passed = true; });
+  await requireAuth(makeReq({}, 'token-password'), res, () => { passed = true; });
   assert.equal(passed, true);
-  assert.equal(req.user.email_verified, true);
-  for (const record of [
-    { email: 'other@example.com', emailVerified: true },
-    { email: 'unverified@example.com', emailVerified: false },
-    { email: 'unverified@example.com', emailVerified: true, disabled: true },
-  ]) {
-    userRecords.uidU = record;
-    const denied = makeRes();
-    await requireAuth(makeReqForCheckout(), denied, () => assert.fail('must reject'));
-    assert.equal(denied.statusCode, 403);
-  }
-  function makeReqForCheckout() {
-    return { ...makeReq({}, 'token-unverified'), path: '/payment/create-subscription' };
-  }
+  const rejected = makeRes();
+  await requireAuth(makeReq({}, 'token-unverified'), rejected, () => assert.fail('must reject'));
+  assert.equal(rejected.statusCode, 401);
 });
 
 test('legacy single-meal sync preserves other meals; bulk sync replaces them', async () => {
@@ -456,6 +437,21 @@ test('entitlements: free accounts have no scan allowance and reset at IST midnig
   assert.equal(res.body.scan_day, istDay());
   const reset = new Date(new Date(res.body.reset_at).getTime() + IST_OFFSET_MS);
   assert.equal(reset.toISOString().slice(11, 19), '00:00:00');
+});
+
+test('legacy paid periods remain valid only until their recorded expiry', async () => {
+  const until = new Date(Date.now() + 86400000);
+  fsDocs.users = { uidA: { play_pro_until_at: { toDate: () => until } } };
+  for (const route of ['/me/entitlements', '/subscription/status', '/me/payment/status']) {
+    const res = makeRes();
+    await callRoute('get', route, makeReq({}, 'token-a'), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.subscribed, true, route);
+  }
+  fsDocs.users.uidA.play_pro_until_at = new Date(Date.now() - 1000);
+  const expired = makeRes();
+  await callRoute('get', '/me/entitlements', makeReq({}, 'token-a'), expired);
+  assert.equal(expired.body.subscribed, false);
 });
 
 test('analyze: free users are denied and Pro shares ten scans with barcode', async () => {

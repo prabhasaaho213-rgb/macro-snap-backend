@@ -682,6 +682,16 @@ test('create-subscription: an active subscription is refused with 409', async ()
   assert.equal(razorpayState.lastCreate, null, 'no second subscription may be created');
 });
 
+test('create-subscription: expired legacy Play access requires renewal review', async () => {
+  uidMap['legacy-play@example.com'] = 'uid_legacy_play';
+  fsDocs.users = { uid_legacy_play: { play_pro_until_at: new Date(Date.now() - 1000) } };
+  const res = makeRes();
+  await createSubscription(makeReq({}, { as: 'legacy-play@example.com' }), res);
+  assert.equal(res.statusCode, 409);
+  assert.equal(res.body.error, 'legacy_subscription_review_required');
+  assert.equal(razorpayState.lastCreate, null);
+});
+
 // A user in a free trial must still be able to pay before it ends.
 test('create-subscription: a user on trial may still subscribe', async () => {
   uidMap['trial@example.com'] = 'uid_trial';

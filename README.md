@@ -37,26 +37,29 @@ pull request to `main`; the rules suite runs as a second job with Java 17.
 
 ### Data stores
 
-Firestore serves the app's synced data and Play entitlements. PostgreSQL remains
+Firestore serves the app's synced data and entitlements. PostgreSQL remains
 available for legacy records when configured. Meal edits sync on launch/resume
 with per-record conflict handling. Retire the legacy store only after auditing
 and migrating its remaining records and verifying backups.
 
-## Play setup
+## Authentication and payments
 
-Create the monthly and yearly subscription products and activate their base
-plans and regional prices in Play Console. Enable the Android Publisher API
-and grant the service account access to the app and subscription verification.
-Configure authenticated Pub/Sub push to
-`/payment/google-play/notifications` with the matching
-`PLAY_PUSH_AUDIENCE` and `PLAY_PUSH_SERVICE_ACCOUNT`.
+The API accepts Google sign-in and verified legacy password sessions. Keep
+Email/Password enabled in Firebase while password-only accounts recover and
+link Google. Unverified email sessions are rejected.
 
-With credentials securely supplied to the environment, run
-`node tools/check_play_setup.js` or `npm run check:play`. It checks product
-availability and configuration presence. Send a Play Console test message
-and verify delivery in backend logs separately. Test purchases, pending
-payments, renewals, cancellation, expiry, restore, refunds and account switching
-with license testers before release.
+The Play AAB uses Google Play Billing. Set `PLAY_PACKAGE_NAME`,
+`PLAY_MONTHLY_PRODUCT_ID`, `PLAY_YEARLY_PRODUCT_ID`, `PLAY_PUSH_AUDIENCE`
+and `PLAY_PUSH_SERVICE_ACCOUNT`. Grant the Firebase service account Android
+Publisher access, configure authenticated Pub/Sub push at
+`/payment/google-play/notifications`, then run
+`node tools/check_play_setup.js`. Send a Play Console test notification
+separately and confirm receipt. Existing subscriptions without a verifiable
+token need support reconciliation.
+
+The external GitHub APK uses Razorpay. Configure live keys, webhook secret
+and `RAZORPAY_DIRECT_ENABLED`, then run
+`node tools/check_razorpay.js` with credentials securely supplied.
 
 Gemini usage is logged as aggregate token counts. Set the optional input and
 output USD-per-million variables to the actual model and tier prices for

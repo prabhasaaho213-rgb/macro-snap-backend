@@ -84,13 +84,9 @@ function createPlayBilling(firestore, request = publisher) {
     const result = entitlement(purchase, uid);
     const db = firestore.getDb();
     if (!firestore.isEnabled() || !db) throw new Error('Purchase storage unavailable');
-    if (result.active && !result.acknowledged) {
-      await request('subscriptions/' + encodeURIComponent(result.productId) + '/tokens/' +
-        encodeURIComponent(token) + ':acknowledge', 'POST', {});
-    }
     const tokenRef = db.collection('playPurchaseTokens').doc(hash(token));
     const userRef = db.collection('playSubscriptions').doc(uid);
-    return db.runTransaction(async (tx) => {
+    const verified = await db.runTransaction(async (tx) => {
       const existing = await tx.get(tokenRef);
       const current = await tx.get(userRef);
       if (existing.exists && existing.data().uid !== uid) throw new Error('Purchase belongs to another account');
@@ -124,6 +120,13 @@ function createPlayBilling(firestore, request = publisher) {
       }, { merge: true });
       return result;
     });
+    // Persist the token and entitlement before acknowledging. If the write
+    // fails, Play can redeliver the unacknowledged purchase for a retry.
+    if (verified.active && result.active && !result.acknowledged) {
+      await request('subscriptions/' + encodeURIComponent(result.productId) + '/tokens/' +
+        encodeURIComponent(token) + ':acknowledge', 'POST', {});
+    }
+    return verified;
   }
 
   // Stop renewals before deleting the account and its token index. A failed
@@ -133,7 +136,13 @@ function createPlayBilling(firestore, request = publisher) {
     if (!uid || !firestore.isEnabled() || !db) throw new Error('Purchase storage unavailable');
     // The subscription and token index are written in one transaction.
     const subscription = await db.collection('playSubscriptions').doc(uid).get();
-    if (!subscription.exists) return;
+    if (!subscription.exists) {
+      const user = await db.collection('users').doc(uid).get();
+      if (user.exists && user.data().play_pro_until_at != null) {
+        throw new Error('Legacy Play subscription requires support review');
+      }
+      return;
+    }
     const tokens = await db.collection('playPurchaseTokens').where('uid', '==', uid).get();
     for (const doc of tokens.docs) {
       const token = doc.data().token;
@@ -184,10 +193,14 @@ function createPlayBilling(firestore, request = publisher) {
     return { active: data.active === true && Date.parse(data.until) > Date.now(), until: data.until };
   }
 
-  function register(app, { requireAuth, rateLimit, identityOf, sendFailure }) {
+  function register(app, { requireAuth, rateLimit, identityOf, entitlementsFor }) {
     app.post('/payment/google-play/account', requireAuth, rateLimit('/payment/google-play/account'), async (req, res) => {
       try {
-        await registerAccount(identityOf(req).uid);
+        const identity = identityOf(req);
+        if (await entitlementsFor(identity).then((ent) => ent.subscribed)) {
+          return res.status(409).json({ error: 'already_subscribed' });
+        }
+        await registerAccount(identity.uid);
         return res.sendStatus(204);
       } catch (_) { return res.sendStatus(503); }
     });

@@ -1,7 +1,6 @@
 'use strict';
 
 const crypto = require('crypto');
-const { choiceEnabled, createExternalBilling } = require('./play_external_billing');
 const { firstSubscriptionCharge, findCapturedSubscriptionPayment, sendAdminAlert } = require('./admin_alerts');
 const { CheckoutBusy, withSubscriptionCreation } = require('./subscription_guard');
 
@@ -36,20 +35,15 @@ function paidCycleEnd(sub) {
 
 function registerPaymentRoutes(app, {
   razorpay, firestore, requireAuth, rateLimit, identityOf, entitlementsFor,
-  introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive, playBilling,
+  introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive,
 }) {
-  const external = createExternalBilling(firestore);
   const directRazorpayEnabled = () =>
     process.env.RAZORPAY_DIRECT_ENABLED === 'true' && !!razorpay &&
     !!process.env.RAZORPAY_WEBHOOK_SECRET && firestore.isEnabled() &&
     (process.env.NODE_ENV !== 'production' ||
       /^rzp_live_/.test(process.env.RAZORPAY_KEY_ID || ''));
-  external.register(app);
-  app.get('/payment/google-play/choice-config', requireAuth, (req, res) => {
-    res.json({ enabled: choiceEnabled() && !!razorpay && firestore.isEnabled() });
-  });
-  // The separately distributed GitHub APK can use Razorpay without Play's
-  // user-choice flow. Play builds never request this route.
+  // Android clients can request Razorpay. Confirm applicable Play billing
+  // program requirements before distributing checkout through Google Play.
   // This reports a boolean only. Subscription creation and verification
   // still require a verified account. The offer can load while Firebase
   // restores the signed-in session.
@@ -163,18 +157,22 @@ function registerPaymentRoutes(app, {
 
       const planType = req.body.plan_type || 'monthly';
       if (!['monthly', 'yearly'].includes(planType)) return res.status(400).json({ error: 'Invalid plan' });
-      const token = req.body.external_transaction_token;
-      if (token && !choiceEnabled()) return res.status(503).json({ error: 'Alternative billing unavailable' });
-      if (!token && !directRazorpayEnabled()) {
+      if (!directRazorpayEnabled()) {
         return res.status(403).json({ error: 'checkout_disabled' });
+      }
+      // Old Play records without a verified token need manual reconciliation.
+      // A current Play subscription is already blocked by entitlementsFor.
+      const legacy = await firestore.getDb().collection('users').doc(id.uid).get();
+      const playRecord = await firestore.getDb().collection('playSubscriptions').doc(id.uid).get();
+      if (legacy.exists && legacy.data().play_pro_until_at != null && !playRecord.exists) {
+        return res.status(409).json({
+          error: 'legacy_subscription_review_required',
+          message: 'Contact support to confirm your previous subscription has ended before starting another.',
+        });
       }
       const result = await withSubscriptionCreation(firestore, razorpay, id.uid, async (attempt) => {
         // Recheck while holding the shared checkout reservation.
         if ((await entitlementsFor(id)).subscribed) throw new CheckoutBusy();
-        let choiceId = null;
-        if (token) {
-          choiceId = await external.prepare(id.uid, token, planType);
-        }
         checkoutStage = 'plan';
         const planId = await getPlanId(planType);
 
@@ -218,12 +216,11 @@ function registerPaymentRoutes(app, {
           // instead (verified live) so the hosted page prefills the user's
           // email/contact. The phone travels in `notes` so webhooks can still
           // map the subscription back to the user.
-          notes: { phone, checkout_attempt: attempt.id, ...(choiceId ? { play_choice_id: choiceId } : {}) },
+          notes: { phone, checkout_attempt: attempt.id },
         });
         checkoutStage = 'save';
         await attempt.created(subscription.id);
 
-        if (choiceId) await external.attach(choiceId, subscription.id);
 
         // Track the subscription → user mapping so webhooks can find the user.
         // Write BOTH Postgres (legacy) and Firestore — the Firestore-only
@@ -400,14 +397,6 @@ function registerPaymentRoutes(app, {
         return res.status(403).json({ error: 'Payment does not belong to this account' });
       }
 
-      if (razorpay_subscription_id) {
-        const sub = await razorpay.subscriptions.fetch(razorpay_subscription_id);
-        if (sub.notes?.play_choice_id) {
-          await external.record(sub.notes.play_choice_id, sub.id, payment);
-          try { await external.deliver(payment.id); }
-          catch (_) { console.warn('Play external report queued for retry'); }
-        }
-      }
 
       // Where the activation actually landed. A response of success:true means
       // "you are Pro", and the app unlocks Pro locally on it — so it may only be
@@ -563,20 +552,12 @@ function registerPaymentRoutes(app, {
 
       const event = req.body;
       const eventType = event?.event || '';
-      if (eventType === 'refund.processed') {
-        const refund = event?.payload?.refund?.entity;
-        if (refund?.payment_id) {
-          await external.refund(refund.payment_id, refund);
-          try { await external.deliver(refund.id); }
-          catch (_) { console.warn('Play external refund report queued for retry'); }
-        }
-      }
       const eventAt = Number(event?.created_at) || 0;
       let sub = event?.payload?.subscription?.entity;
       let payment = event?.payload?.payment?.entity;
       const subscriptionId = sub?.id || payment?.subscription_id;
       // Payment-only webhooks can omit the subscription entity and its
-      // billing-choice note. Fetch it before acknowledging the charge.
+      // subscription details. Fetch them before acknowledging the charge.
       if (!sub && /^sub_[A-Za-z0-9]+$/.test(subscriptionId || '') && payment?.status === 'captured') {
         sub = await razorpay.subscriptions.fetch(subscriptionId);
       }
@@ -659,11 +640,6 @@ function registerPaymentRoutes(app, {
             .get();
           if (subDoc.exists) phone = (subDoc.data() || {}).phone || null;
         } catch (_) {}
-      }
-      if (sub?.notes?.play_choice_id && payment?.status === 'captured') {
-        await external.record(sub.notes.play_choice_id, subscriptionId, payment);
-        try { await external.deliver(payment.id); }
-        catch (_) { console.warn('Play external report queued for retry'); }
       }
       // Count actual captured charges, including renewals that do not open
       // Checkout. Both paths use the same payment ID, so retries and replays
@@ -827,7 +803,6 @@ function registerPaymentRoutes(app, {
       // Identity from the token — the URL no longer carries an identifier.
       const identity = identityOf(req);
       const phone = identity.identifier;
-      const play = await playBilling?.status(identity.uid);
       // Firestore first (DB-less deployment's source of truth), Postgres
       // fallback — same pattern as /subscription/status.
       let subscribed = false;
@@ -850,6 +825,12 @@ function registerPaymentRoutes(app, {
             if (!subscribed && proUntilActive(doc.data().pro_until)) {
               subscribed = true;
               proUntil = doc.data().pro_until;
+            }
+            // Retain access through the last verified legacy paid period.
+            const legacyUntil = doc.data().play_pro_until_at;
+            if (!subscribed && proUntilActive(legacyUntil)) {
+              subscribed = true;
+              proUntil = new Date(legacyUntil.toDate?.() || legacyUntil).toISOString();
             }
           }
           const snap = await firestore
@@ -889,10 +870,6 @@ function registerPaymentRoutes(app, {
         }
         payment = payments.rows[0] || null;
         if (payment) introUsed = true;
-      }
-      if (!subscribed && play?.active) {
-        subscribed = true;
-        proUntil = play.until;
       }
       res.json({
         subscribed,

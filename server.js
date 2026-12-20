@@ -11,9 +11,9 @@ const { registerAdminDashboard } = require('./admin_dashboard');
 const { scanRequest, parseScanCorrection, verifyScanCorrection, parseScanResponse, dietPlanPrompt, CHAT_SYSTEM_PROMPT, guruContextBlock } = require('./gemini_prompts');
 const { registerPaymentRoutes } = require('./payment_routes');
 const { createPlayBilling } = require('./play_billing');
+const playBilling = createPlayBilling(firestore);
 const { registerFoodCatalog } = require('./food_catalog');
 const { registerTextLog } = require('./text_log');
-const playBilling = createPlayBilling(firestore);
 const lb = require('./leaderboard');
 
 const Razorpay = require('razorpay');
@@ -202,9 +202,9 @@ const RATE_WINDOWS = {
   '/food/submissions': 10,
   '/meals/photo': 20,
   '/meals/sync': 5,
-  '/payment/google-play/account': 5,
   '/payment/verify': 10,
-  '/payment/google-play/verify': 10,
+  '/payment/google-play/account': 10,
+  '/payment/google-play/verify': 20,
   '/generate-diet-plan': 6,
   // Referral codes are 6 characters from a 32-symbol alphabet. Nothing stopped
   // a signed-in script from trying thousands a minute until one hit, and each
@@ -913,7 +913,8 @@ async function introUsedFor({ uid, identifier }) {
 // free instead of giving away Pro forever. True for a parseable future date.
 function proUntilActive(iso) {
   if (!iso) return false;
-  const t = Date.parse(typeof iso === 'string' ? iso : String(iso));
+  const value = typeof iso.toDate === 'function' ? iso.toDate() : iso;
+  const t = value instanceof Date ? value.getTime() : Date.parse(String(value));
   return Number.isFinite(t) && t > Date.now();
 }
 
@@ -945,6 +946,13 @@ async function entitlementsFor({ uid, identifier, emailVerified, isAdmin }) {
       if (d.subscribed === true) subscribed = true;
       // A referral's 30-day window counts as Pro until it passes.
       if (!subscribed && proUntilActive(d.pro_until)) subscribed = true;
+      // Refresh an existing Play entitlement when needed, including a missed
+      // renewal notification. Legacy records without tokens retain paid access
+      // through their recorded expiry.
+      if (!subscribed && d.play_pro_until_at) {
+        const play = await playBilling.status(uid);
+        subscribed = play ? play.active : proUntilActive(d.play_pro_until_at);
+      }
       storedDay = d.scanDay || null;
       count = Number(d.scanCount) || 0;
     } catch (_) {}
@@ -969,10 +977,6 @@ async function entitlementsFor({ uid, identifier, emailVerified, isAdmin }) {
     }
   }
 
-  if (!subscribed && uid) {
-    const play = await playBilling.status(uid);
-    if (play?.active) subscribed = true;
-  }
   const used = storedDay === day ? count : 0;
   return {
     subscribed,
@@ -4102,13 +4106,14 @@ app.get('/cron/leaderboard-gc', leaderboardGc);
 // _db.collection('habitData')), and the app contains no '/habits/sync' or
 // '/habits/list' call anywhere. They were dead, so they are removed.
 
-playBilling.register(app, { requireAuth, rateLimit, identityOf, sendFailure });
 registerFoodCatalog(app, { requireAuth, rateLimit, identityOf, firestore });
 registerTextLog(app, { requireAuth, rateLimit, identityOf, entitlementsFor, firestore, geminiGenerate, istDayKey });
 
+playBilling.register(app, { requireAuth, rateLimit, identityOf, entitlementsFor });
+
 registerPaymentRoutes(app, {
   razorpay, firestore, requireAuth, rateLimit, identityOf, entitlementsFor,
-  introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive, playBilling,
+  introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive,
 });
 
 // Everything the app needs to show the free-scan allowance: the server is
@@ -4185,17 +4190,18 @@ app.post('/account/delete', requireAuth, async (req, res) => {
     //    that no longer exists" is not something worth remembering about a
     //    deleted account.
     const fUid = id.uid || await firestore.resolveUid(identifier);
-    // Preserve the token index until Play confirms renewal cancellation.
-    if (fUid && firestore.isEnabled()) {
-      try { await playBilling.cancelForDeletion(fUid); }
-      catch (err) {
-        console.error('[account/delete] Play cancellation failed:', err.message);
-        return res.status(503).json({ error: 'play_cancellation_failed',
-          message: 'Google Play cancellation could not be confirmed. No account data was deleted. Check your Play subscriptions and retry.' });
+      // Keep the purchase-token index until Google confirms cancellation.
+      if (fUid && firestore.isEnabled()) {
+        try { await playBilling.cancelForDeletion(fUid); }
+        catch (err) {
+          console.error('[account/delete] Play cancellation failed:', err.message);
+          return res.status(503).json({ error: 'play_cancellation_failed',
+            message: 'Could not stop Google Play renewal. Manage your subscription in Google Play and retry.' });
+        }
       }
-    }
 
-    // 2) Write the tombstone. It holds NO email, phone or name â€” only an HMAC
+
+      // 2) Write the tombstone. It holds NO email, phone or name â€” only an HMAC
     //    fingerprint of the identifier, which is enough to answer "has this
     //    identity spent the â‚¹1 month?" and useless for anything else. See
     //    tombstoneFingerprint() for why, and for the retention window.
@@ -4356,6 +4362,19 @@ app.post('/account/delete', requireAuth, async (req, res) => {
           } catch (_) {}
           if (!alreadyGone) note('subscription ' + subId + ' not cancelled', e);
         }
+      }
+
+      // Remove server-only Play indexes after cancellation.
+      if (fUid && firestore.isEnabled()) {
+        try {
+          await db.collection('playAccountIds').doc(crypto.createHash('sha256').update(fUid).digest('hex')).delete();
+          const tokens = await db.collection('playPurchaseTokens').where('uid', '==', fUid).get();
+          for (let i = 0; i < tokens.docs.length; i += 400) {
+            const batch = db.batch();
+            for (const doc of tokens.docs.slice(i, i + 400)) batch.delete(doc.ref);
+            await batch.commit();
+          }
+        } catch (e) { note('Play index cleanup', e); }
       }
 
       // 4b) Account-owned collections, in bounded batches.
@@ -4606,6 +4625,9 @@ app.get('/subscription/status', requireAuth, async (req, res) => {
             subscribed: true,
             ...(doc.data().pro_until ? { pro_until: doc.data().pro_until } : {}),
           });
+        }
+        if (doc.exists && proUntilActive(doc.data().play_pro_until_at)) {
+          return res.json({ subscribed: true, pro_until: new Date(doc.data().play_pro_until_at.toDate?.() || doc.data().play_pro_until_at).toISOString() });
         }
         if (doc.exists) introUsed = doc.data().intro_used === true;
         // Legacy payers predate the flag: their payment record is the proof.

@@ -43,7 +43,7 @@ test('metrics page through accounts, count access and deduplicate INR payments',
   const rows = {
     users: [
       { id: 'a', lastActiveAt: now, lastPlayActivityAt: { toMillis: () => Date.parse(now) } },
-      { id: 'b', pro_until: 'future', lastPlayActivityAt: '2020-01-01T00:00:00Z' },
+      { id: 'b', play_pro_until_at: 'future', lastPlayActivityAt: '2020-01-01T00:00:00Z' },
       { id: 'orphan', subscribed: true, lastPlayActivityAt: now },
       { id: 'subscriber', subscribed: true },
       { id: 'cancelled', subscribed: false },

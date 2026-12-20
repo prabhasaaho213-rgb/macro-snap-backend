@@ -44,29 +44,16 @@ async function verifyIdToken(token) {
 
 // Express middleware: 401 unless the request carries a valid ID token.
 async function requireAuth(req, res, next) {
-  let claims = await verifyIdToken(bearerToken(req));
+  const claims = await verifyIdToken(bearerToken(req));
   if (!claims || !claims.uid) {
     return res.status(401).json({
       error: 'unauthenticated',
       message: 'Sign in to use this feature.',
     });
   }
-  // Email/password accounts must prove ownership before accessing legacy
-  // records keyed by email, including when calling the API outside the app.
-  if (claims.email && claims.email_verified !== true) {
-    // A verified account can still present an older ID token. For checkout,
-    // confirm the current Firebase record for this same UID and email.
-    let verified = false;
-    if (req.path === '/payment/create-subscription') {
-      try {
-        const user = await firestore.getAdmin().auth().getUser(claims.uid);
-        verified = !user.disabled && user.emailVerified === true &&
-          typeof user.email === 'string' && user.email.toLowerCase() === claims.email.toLowerCase();
-      } catch (_) { /* Fail closed if the current record cannot be checked. */ }
-      if (!verified) console.warn('Razorpay checkout blocked', { reason: 'email_not_verified' });
-    }
-    if (!verified) return res.status(403).json({ error: 'email_not_verified' });
-    claims = { ...claims, email_verified: true };
+  // Never use an unverified email to look up legacy identifier-keyed data.
+  if ((claims.email || claims.firebase?.sign_in_provider === 'password') && claims.email_verified !== true) {
+    return res.status(401).json({ error: 'untrusted_identity' });
   }
   req.user = claims;
   return next();

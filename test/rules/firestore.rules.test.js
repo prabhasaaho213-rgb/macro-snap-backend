@@ -48,6 +48,14 @@ function asUser(uid, token = {}) {
   return env.authenticatedContext(uid, token).firestore();
 }
 
+test('only verified password accounts can recover their own data', async () => {
+  const unverified = asUser('uid-a', { firebase: { sign_in_provider: 'password' }, email_verified: false });
+  const verified = asUser('uid-a', { firebase: { sign_in_provider: 'password' }, email_verified: true });
+  await assertFails(unverified.doc('users/uid-a').get());
+  await assertSucceeds(verified.doc('users/uid-a').get());
+  await assertFails(verified.doc('users/uid-b').get());
+});
+
 async function seed(fn) {
   await env.withSecurityRulesDisabled(async (context) => {
     await fn(context.firestore());

@@ -1,4 +1,6 @@
 'use strict';
+// Exercise production tombstone behavior with a test-only key.
+process.env.TOMBSTONE_SECRET = 'test-only-tombstone-key';
 // Free-trial REMOVAL + /chat nutrition-assistant tests. Same zero-dep harness
 // as payment.test.js: express and friends are stubbed through Module._load,
 // Firestore is an in-memory fake, and Gemini's HTTP call is a scripted fetch.
@@ -35,6 +37,9 @@ const firestoreStub = {
         get: async () => {
           const d = (fsDocs[name] || {})[id];
           return { exists: !!d, data: () => d || {} };
+        },
+        delete: async () => {
+          if (fsDocs[name]) delete fsDocs[name][id];
         },
         // Ref markers so runTransaction's tx.get/tx.set can resolve the doc.
         _col: name,
