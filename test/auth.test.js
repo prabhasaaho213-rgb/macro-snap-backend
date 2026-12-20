@@ -101,14 +101,20 @@ const tokenClaims = {
   'token-a': { uid: 'uidA', email: 'a@example.com', email_verified: true },
   'token-b': { uid: 'uidB', email: 'b@example.com', email_verified: true },
   'token-phone': { uid: 'uidP', phone_number: '+919000000001' },
+  'token-unverified': { uid: 'uidU', email: 'unverified@example.com', email_verified: false },
 };
 let adminAvailable = true;
+let userRecords = {};
 const adminStub = {
   auth: () => ({
     verifyIdToken: async (token) => {
       const claims = tokenClaims[token];
       if (!claims) throw new Error('auth/invalid-id-token');
       return claims;
+    },
+    getUser: async (uid) => {
+      if (!userRecords[uid]) throw new Error('auth/user-not-found');
+      return userRecords[uid];
     },
   }),
 };
@@ -221,6 +227,7 @@ beforeEach(() => {
   for (const k of Object.keys(fsDocs)) delete fsDocs[k];
   fsSets.length = 0;
   adminAvailable = true;
+  userRecords = {};
 });
 
 // ── helpers ─────────────────────────────────────────────────────────────
@@ -339,6 +346,37 @@ test('auth: a valid token passes and identifies the caller', async () => {
   await callRoute('get', '/me/entitlements', makeReq({}, 'token-a'), res);
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.scans_limit, 0);
+});
+
+test('auth: checkout rejects unverified email before creating a subscription', async () => {
+  const res = makeRes();
+  await callRoute('post', '/payment/create-subscription', makeReq({}, 'token-unverified'), res);
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.body.error, 'email_not_verified');
+});
+
+test('auth: checkout accepts a stale token only for the same currently verified email', async () => {
+  const { requireAuth } = require('../auth');
+  const req = makeReq({}, 'token-unverified');
+  req.path = '/payment/create-subscription';
+  userRecords.uidU = { email: 'unverified@example.com', emailVerified: true, disabled: false };
+  let passed = false;
+  await requireAuth(req, makeRes(), () => { passed = true; });
+  assert.equal(passed, true);
+  assert.equal(req.user.email_verified, true);
+  for (const record of [
+    { email: 'other@example.com', emailVerified: true },
+    { email: 'unverified@example.com', emailVerified: false },
+    { email: 'unverified@example.com', emailVerified: true, disabled: true },
+  ]) {
+    userRecords.uidU = record;
+    const denied = makeRes();
+    await requireAuth(makeReqForCheckout(), denied, () => assert.fail('must reject'));
+    assert.equal(denied.statusCode, 403);
+  }
+  function makeReqForCheckout() {
+    return { ...makeReq({}, 'token-unverified'), path: '/payment/create-subscription' };
+  }
 });
 
 test('legacy single-meal sync preserves other meals; bulk sync replaces them', async () => {

@@ -166,7 +166,7 @@ function registerPaymentRoutes(app, {
       const token = req.body.external_transaction_token;
       if (token && !choiceEnabled()) return res.status(503).json({ error: 'Alternative billing unavailable' });
       if (!token && !directRazorpayEnabled()) {
-        return res.status(403).json({ error: 'Use the Google Play billing choice flow' });
+        return res.status(403).json({ error: 'checkout_disabled' });
       }
       const result = await withSubscriptionCreation(firestore, razorpay, id.uid, async (attempt) => {
         // Recheck while holding the shared checkout reservation.
