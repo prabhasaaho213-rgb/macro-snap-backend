@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { usageSummary, reserveDailyAi } = require('../ai_usage');
+const { usageSummary, reserveDailyAi, refundDailyAi } = require('../ai_usage');
 
 test('usage logs contain counts and optional estimates only', () => {
   assert.equal(usageSummary(null, 'scan'), null);
@@ -20,8 +20,14 @@ test('daily quota fails closed and resets by day', async () => {
       set: (_, value) => { data = value; } }),
   }) };
   const reserve = day => reserveDailyAi({ firestore, uid: 'uid', day, kind: 'chat', limit: 1 });
-  assert.deepEqual(await reserve('day1'), { ok: true });
+  const first = await reserve('day1');
+  assert.equal(first.ok, true);
   assert.deepEqual(await reserve('day1'), { ok: false });
-  assert.deepEqual(await reserve('day2'), { ok: true });
+  assert.equal(await refundDailyAi({ firestore, reservation: first }), true);
+  assert.equal(await refundDailyAi({ firestore, reservation: first }), false);
+  const second = await reserve('day1');
+  assert.equal(second.ok, true);
+  assert.equal((await reserve('day2')).ok, true);
+  assert.equal(await refundDailyAi({ firestore, reservation: second }), false);
   assert.deepEqual(await reserveDailyAi({ firestore: { isEnabled: () => false }, uid: 'uid' }), { unavailable: true });
 });

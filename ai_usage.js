@@ -1,4 +1,5 @@
 'use strict';
+const { randomUUID } = require('node:crypto');
 
 // Only aggregate token counts are logged. Prompts, photos and account IDs are excluded.
 function nonnegative(value) {
@@ -26,18 +27,43 @@ async function reserveDailyAi({ firestore, uid, day, kind, limit }) {
   try {
     const db = firestore.getDb();
     const ref = db.collection('aiDailyUsage').doc(uid);
+    const reservationId = randomUUID();
     return await db.runTransaction(async tx => {
       const snapshot = await tx.get(ref);
       const data = snapshot.exists ? snapshot.data() || {} : {};
       const counts = data.day === day ? (data.counts || {}) : {};
       const count = Number(counts[kind]) || 0;
       if (count >= limit) return { ok: false };
-      tx.set(ref, { day, counts: { ...counts, [kind]: count + 1 } });
-      return { ok: true };
+      const reservations = data.day === day ? (data.reservations || {}) : {};
+      tx.set(ref, { day, counts: { ...counts, [kind]: count + 1 },
+        reservations: { ...reservations, [reservationId]: kind } });
+      return { ok: true, reservationId, day, kind, uid };
     });
   } catch (_) {
     return { unavailable: true };
   }
 }
 
-module.exports = { usageSummary, reserveDailyAi };
+// A reservation can be refunded only once and never against a newer day.
+async function refundDailyAi({ firestore, reservation }) {
+  if (!reservation?.reservationId || !firestore.isEnabled()) return false;
+  try {
+    const db = firestore.getDb();
+    const ref = db.collection('aiDailyUsage').doc(reservation.uid);
+    return await db.runTransaction(async tx => {
+      const snapshot = await tx.get(ref);
+      const data = snapshot.exists ? snapshot.data() || {} : {};
+      const reservations = { ...(data.reservations || {}) };
+      if (data.day !== reservation.day || reservations[reservation.reservationId] !== reservation.kind) return false;
+      delete reservations[reservation.reservationId];
+      const counts = { ...(data.counts || {}) };
+      counts[reservation.kind] = Math.max(0, (Number(counts[reservation.kind]) || 0) - 1);
+      tx.set(ref, { day: data.day, counts, reservations });
+      return true;
+    });
+  } catch (_) {
+    return false;
+  }
+}
+
+module.exports = { usageSummary, reserveDailyAi, refundDailyAi };
