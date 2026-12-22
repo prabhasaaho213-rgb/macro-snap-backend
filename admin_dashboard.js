@@ -67,16 +67,18 @@ async function listAccounts(auth) {
 
 async function dashboardSnapshot(firestore, proUntilActive, now = Date.now()) {
   const db = firestore.getDb();
-  const [accounts, profiles, payments, subscriptions, playConsole] = await Promise.all([
+  const [accounts, profiles, payments, subscriptions, playConsole, playOrders] = await Promise.all([
     listAccounts(firestore.getAdmin().auth()),
     db.collection('users').select('firstPlayActivityAt', 'lastPlayActivityAt', 'subscribed', 'pro_until', 'play_pro_until_at', 'subscriptionId').get(),
     db.collection('payments').where('status', '==', 'approved')
       .select('amount', 'currency', 'transactionRef', 'createdAt').get(),
     db.collection('subscriptions').select('uid', 'identifier', 'phone', 'status', 'createdAt', 'updatedAt').get(),
     playInstallTotals(now),
+    db.collection('playOrderRevenue').select('currency', 'amountMinor', 'minorDigits', 'createdAt').get(),
   ]);
   const periods = Object.fromEntries(Object.keys(reportMonths).map((period) =>
-    [period, { totalUsers: 0, grossRevenuePaise: 0, recordedPayments: 0 }]));
+    [period, { totalUsers: 0, grossRevenuePaise: 0, recordedPayments: 0,
+      playGrossRevenuePaise: 0, playRecordedPayments: 0, playOtherCurrencies: {} }]));
   const windows = Object.entries(reportMonths).map(([period, months]) =>
     ({ start: monthsAgo(now, months), lifetime: months === 0, totals: periods[period] }));
   const { latest, byId } = latestSubscriptions(subscriptions, accounts);
@@ -126,6 +128,29 @@ async function dashboardSnapshot(firestore, proUntilActive, now = Date.now()) {
       if (!window.lifetime && (!timestamp || timestamp < window.start || timestamp > now)) continue;
       window.totals.grossRevenuePaise += paise;
       window.totals.recordedPayments++;
+    }
+  }
+
+  for (const doc of playOrders.docs) {
+    const order = doc.data();
+    const timestamp = millis(order.createdAt);
+    if (!timestamp || !/^[A-Z]{3}$/.test(order.currency || '') ||
+        !Number.isSafeInteger(order.amountMinor) || order.amountMinor <= 0 ||
+        !Number.isInteger(order.minorDigits) || order.minorDigits < 0 || order.minorDigits > 3) continue;
+    for (const window of windows) {
+      if (!window.lifetime && (timestamp < window.start || timestamp > now)) continue;
+      if (order.currency === 'INR' && order.minorDigits === 2) {
+        window.totals.grossRevenuePaise += order.amountMinor;
+        window.totals.recordedPayments++;
+        window.totals.playGrossRevenuePaise += order.amountMinor;
+        window.totals.playRecordedPayments++;
+      } else {
+        const other = window.totals.playOtherCurrencies;
+        const entry = other[order.currency] ||= { amountMinor: 0, minorDigits: order.minorDigits, recordedPayments: 0 };
+        if (entry.minorDigits !== order.minorDigits) continue;
+        entry.amountMinor += order.amountMinor;
+        entry.recordedPayments++;
+      }
     }
   }
 

@@ -2,16 +2,6 @@
 
 const crypto = require('crypto');
 const { firstSubscriptionCharge, findCapturedSubscriptionPayment, sendAdminAlert } = require('./admin_alerts');
-const { CheckoutBusy, withSubscriptionCreation } = require('./subscription_guard');
-
-function matchesPlan(plan, period) {
-  if (!['monthly', 'yearly'].includes(period)) return false;
-  const amount = period === 'yearly' ? 99900 : 9900;
-  return plan?.item?.amount === amount && plan.item.currency === 'INR' &&
-    typeof plan.item.name === 'string' &&
-    plan.item.name.trim().toLowerCase() === 'macrosnap pro ' + period &&
-    plan.period === period && plan.interval === 1;
-}
 
 // End of the billing period the customer has ALREADY paid for, as an ISO
 // string — null when Razorpay reported no cycle, or the cycle is already over.
@@ -34,240 +24,17 @@ function paidCycleEnd(sub) {
 }
 
 function registerPaymentRoutes(app, {
-  razorpay, firestore, requireAuth, rateLimit, identityOf, entitlementsFor,
-  introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive,
+  razorpay, firestore, requireAuth, rateLimit, identityOf,
+  dbAvailable, dbq, sendFailure, proUntilActive,
 }) {
-  const directRazorpayEnabled = () =>
-    process.env.RAZORPAY_DIRECT_ENABLED === 'true' && !!razorpay &&
-    !!process.env.RAZORPAY_WEBHOOK_SECRET && firestore.isEnabled() &&
-    (process.env.NODE_ENV !== 'production' ||
-      /^rzp_live_/.test(process.env.RAZORPAY_KEY_ID || ''));
-  // Android clients can request Razorpay. Confirm applicable Play billing
-  // program requirements before distributing checkout through Google Play.
-  // This reports a boolean only. Subscription creation and verification
-  // still require a verified account. The offer can load while Firebase
-  // restores the signed-in session.
-  let readinessCache;
-  async function checkRazorpayReadiness() {
-    if (!directRazorpayEnabled()) return false;
-    const now = Date.now();
-    if (readinessCache && readinessCache.until > now) return readinessCache.result;
-    // A configured key can still be revoked or paired with the wrong secret.
-    // Check a read-only API call before offering checkout; coalesce concurrent
-    // requests so opening the paywall cannot flood Razorpay.
-    const result = (async () => {
-      let timer;
-      try {
-        await Promise.race([
-          razorpay.plans.all({ count: 1, skip: 0 }),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 6000); }),
-        ]);
-        return true;
-      } catch (error) {
-        // Provider errors may contain credentials or customer data. Log only
-        // the HTTP status and a fixed category.
-        const status = Number(error?.statusCode || error?.status || 0);
-        console.error('Razorpay read-only readiness failed', { status: Number.isFinite(status) ? status : 0 });
-        return false;
-      } finally {
-        clearTimeout(timer);
-      }
-    })();
-    readinessCache = { until: now + 30000, result };
-    return result;
-  }
-  app.get('/payment/razorpay/direct-config', async (req, res) => {
-    res.json({ enabled: await checkRazorpayReadiness() });
+  // Existing installations may still query these endpoints. Never create a
+  // new Razorpay mandate. Signed webhooks and cancellation remain available
+  // for subscriptions sold before checkout was removed.
+  app.get('/payment/razorpay/direct-config', (req, res) => {
+    res.json({ enabled: false });
   });
-
-  // Existing subscriptions keep their original plan.
-  const planIds = new Map();
-  async function getPlanId(period) {
-    if (!razorpay || !['monthly', 'yearly'].includes(period)) throw new Error('Invalid plan');
-    if (planIds.has(period)) return planIds.get(period);
-    const amount = period === 'yearly' ? 99900 : 9900;
-    const name = 'MacroSnap Pro ' + period;
-    let match;
-    for (let skip = 0; ; skip += 100) {
-      const page = await razorpay.plans.all({ count: 100, skip });
-      const items = page.items || [];
-      match = items.find(p => matchesPlan(p, period));
-      if (match || items.length < 100) break;
-    }
-    const plan = match || await razorpay.plans.create({
-      period, interval: 1,
-      item: { name, amount, currency: 'INR', description: 'MacroSnap Pro ' + period + ' subscription' },
-      notes: { app: 'macrosnap' },
-    });
-    planIds.set(period, plan.id);
-    return plan.id;
-  }
-
-  // ─── Razorpay: Create Recurring Subscription ───────────────────────────────
-  // Real ₹49/month recurring billing (first month ₹0): creates a Razorpay
-  // Subscription (auto-
-  // charges every month) instead of a one-time order. The app opens checkout
-  // with the returned subscription_id; Razorpay then charges the customer
-  // automatically each billing cycle and fires webhooks we verify below.
-  // Turn a user-supplied identifier into a Razorpay contact (+<country><10
-  // digits>) when it actually looks like a mobile number. Email logins are
-  // common here, so anything that isn't a plain number returns undefined — the
-  // hosted page then asks only for the mobile (required for UPI) and prefills
-  // the email from the attached customer.
-  function normalizeContact(phone) {
-    if (!phone || typeof phone !== 'string') return undefined;
-    const digits = phone.replace(/\D/g, '');
-    if (/^\d{10}$/.test(digits)) return '+91' + digits;
-    if (/^91\d{10}$/.test(digits)) return '+91' + digits.slice(-10);
-    if (/^\+\d{7,15}$/.test(phone)) return phone;
-    return undefined;
-  }
-
-  app.post(
-    '/payment/create-subscription',
-    requireAuth,
-    rateLimit('/payment/create-subscription'),
-    async (req, res) => {
-    let checkoutStage = 'account';
-    try {
-      // The subscription is created for the TOKEN's user: a client-sent phone
-      // would otherwise let anyone attach a payment to someone else's account.
-      const id = identityOf(req);
-      const phone = id.identifier;
-      const name = typeof req.body.name === 'string' ? req.body.name : '';
-      const email = id.email;
-      if (!phone) return res.status(400).json({ error: 'Identity required' });
-      if (!process.env.RAZORPAY_KEY_ID) {
-        return res.status(500).json({ error: 'Razorpay not configured. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to .env' });
-      }
-
-      // One auto-charging subscription per account. Razorpay happily creates a
-      // second one, so without this a second device (or a second tap after a
-      // slow network) begins billing the same person twice — and nothing in the
-      // app would show it until the statement arrived. With the free trial
-      // gone, no skipped path remains: any subscribed account is told
-      // "already subscribed" instead of being double-billed.
-      const ent = await entitlementsFor(id);
-      if (ent.subscribed) {
-        return res.status(409).json({
-          error: 'already_subscribed',
-          message: 'This account already has an active Pro subscription.',
-        });
-      }
-
-      const planType = req.body.plan_type || 'monthly';
-      if (!['monthly', 'yearly'].includes(planType)) return res.status(400).json({ error: 'Invalid plan' });
-      if (!directRazorpayEnabled()) {
-        return res.status(403).json({ error: 'checkout_disabled' });
-      }
-      // Old Play records without a verified token need manual reconciliation.
-      // A current Play subscription is already blocked by entitlementsFor.
-      const legacy = await firestore.getDb().collection('users').doc(id.uid).get();
-      const playRecord = await firestore.getDb().collection('playSubscriptions').doc(id.uid).get();
-      if (legacy.exists && legacy.data().play_pro_until_at != null && !playRecord.exists) {
-        return res.status(409).json({
-          error: 'legacy_subscription_review_required',
-          message: 'Contact support to confirm your previous subscription has ended before starting another.',
-        });
-      }
-      const result = await withSubscriptionCreation(firestore, razorpay, id.uid, async (attempt) => {
-        // Recheck while holding the shared checkout reservation.
-        if ((await entitlementsFor(id)).subscribed) throw new CheckoutBusy();
-        checkoutStage = 'plan';
-        const planId = await getPlanId(planType);
-
-        // Attach a Razorpay customer so the hosted payment page prefills the
-        // user's email (and mobile when we have one) instead of asking for them
-        // — the user already logged in with their email, so it should never be
-        // re-typed. Best-effort: a customer failure never blocks the payment;
-        // without a customer the page simply asks for the details as before.
-        let customerId;
-        try {
-          const customerPayload = {
-            name: (name && name.trim()) || 'MacroSnap User',
-            fail_existing: 0, // reuse the existing customer for repeat subscribers
-          };
-          if (email && email.trim()) customerPayload.email = email.trim();
-          const contact = normalizeContact(phone);
-          if (contact) customerPayload.contact = contact;
-          if (customerPayload.email || customerPayload.contact) {
-            const customer = await razorpay.customers.create(customerPayload);
-            customerId = customer.id;
-          }
-        } catch (e) {
-          console.error('Customer prefill failed (continuing without it):', e.message);
-        }
-
-        checkoutStage = 'reservation';
-        await attempt.start();
-        checkoutStage = 'provider_create';
-        const subscription = await razorpay.subscriptions.create({
-          plan_id: planId,
-          // Razorpay stops charging after total_count cycles, so 12 silently
-          // ended Pro (and the billing) one year after signup. 100 is Razorpay's
-          // own maximum — effectively open-ended — and the webhook still reacts to
-          // `halted`/`cancelled`, so a failed card ends the subscription properly.
-          total_count: 100,
-          customer_notify: 1,
-          ...(customerId ? { customer_id: customerId } : {}),
-          // NOTE: do NOT pass an inline `customer` block here — Razorpay's
-          // Subscriptions API rejects it ("customer is/are not required and
-          // should not be sent"). Attach a pre-created customer via `customer_id`
-          // instead (verified live) so the hosted page prefills the user's
-          // email/contact. The phone travels in `notes` so webhooks can still
-          // map the subscription back to the user.
-          notes: { phone, checkout_attempt: attempt.id },
-        });
-        checkoutStage = 'save';
-        await attempt.created(subscription.id);
-
-
-        // Track the subscription → user mapping so webhooks can find the user.
-        // Write BOTH Postgres (legacy) and Firestore — the Firestore-only
-        // deployment has no Postgres, and the webhook falls back to Firestore.
-        await dbq(
-          `INSERT INTO subscriptions (id, phone, status) VALUES ($1, $2, $3)
-           ON CONFLICT (id) DO UPDATE SET phone = EXCLUDED.phone, status = EXCLUDED.status`,
-          [subscription.id, phone, subscription.status || 'created']
-        );
-        try {
-          // The token's uid first: resolveUid(phone) is a lookup that misses for an
-          // email identity (or a number Firebase does not hold), and this mapping
-          // is what /payment/verify trusts to decide who owns the payment.
-          const fUid = id.uid || (await firestore.resolveUid(phone));
-          await firestore.set(
-            'subscriptions/' + subscription.id,
-            {
-              uid: fUid || null,
-              identifier: phone,
-              phone: phone,
-              status: subscription.status || 'created',
-              updatedAt: new Date(),
-            },
-            { merge: true }
-          );
-        } catch (_) {}
-
-        return {
-          subscription_id: subscription.id,
-          amount: planType === 'yearly' ? 99900 : 9900,
-          currency: 'INR',
-          intro_offer: false,
-          razorpay_key: process.env.RAZORPAY_KEY_ID,
-          checkout_url: subscription.short_url || null,
-        };
-      });
-      return res.json(result);
-    } catch (e) {
-      if (e instanceof CheckoutBusy) return res.status(409).json({ error: e.code, message: e.message });
-      // Never return raw Razorpay errors, which can contain customer data.
-      // Record the failing stage and status so production failures can be traced.
-      const status = Number(e?.statusCode || e?.status || 0);
-      console.error('Razorpay checkout creation failed', {
-        stage: checkoutStage, status: Number.isFinite(status) ? status : 0,
-      });
-      return res.status(500).json({ error: 'checkout_unavailable' });
-    }
+  app.post('/payment/create-subscription', requireAuth, rateLimit('/payment/create-subscription'), (req, res) => {
+    res.status(410).json({ error: 'checkout_removed' });
   });
 
   // ─── Razorpay: Verify Payment (order or subscription) ──────────────────────
@@ -888,4 +655,4 @@ function registerPaymentRoutes(app, {
   app.get('/payment/status/:phone', requireAuth, paymentStatusHandler);
 }
 
-module.exports = { registerPaymentRoutes, matchesPlan };
+module.exports = { registerPaymentRoutes };

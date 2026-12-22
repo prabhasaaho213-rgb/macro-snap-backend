@@ -370,18 +370,6 @@ const razorpay =
       })
     : null;
 
-// Log only boolean readiness conditions. Never log payment credentials.
-if (process.env.VERCEL_ENV === 'production') {
-  console.info('Razorpay direct checkout readiness', {
-    enabled: process.env.RAZORPAY_DIRECT_ENABLED === 'true',
-    credentialsPresent: Boolean(razorpay),
-    liveKey: /^rzp_live_/.test(process.env.RAZORPAY_KEY_ID || ''),
-    webhookConfigured: Boolean(process.env.RAZORPAY_WEBHOOK_SECRET),
-    firestoreReady: firestore.isEnabled(),
-    productionMode: process.env.NODE_ENV === 'production',
-  });
-}
-
 app.get('/', (req, res) => res.send('OK'));
 
 // Liveness probe. Deliberately says nothing sensitive — no keys, no counts of
@@ -4277,6 +4265,7 @@ app.post('/account/delete', requireAuth, async (req, res) => {
         ['meals', () => db.collection('meals').where('uid', '==', fUid)],
         ['mealPhotos', () => db.collection('mealPhotos').where('uid', '==', fUid)],
         ['payments', () => db.collection('payments').where('uid', '==', fUid)],
+        ['Play order revenue', () => db.collection('playOrderRevenue').where('uid', '==', fUid)],
         ['referrals', () => db.collection('referrals').where('uid', '==', fUid)],
       ];
       for (const [label, query] of owned) {

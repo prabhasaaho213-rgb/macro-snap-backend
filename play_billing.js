@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const { GoogleAuth, OAuth2Client } = require('google-auth-library');
+const { syncPlayOrder, orderRecord, orderKey, validOrderId } = require('./play_order_revenue');
 
 const PACKAGE = process.env.PLAY_PACKAGE_NAME || 'com.macrosnap.macro_snap';
 const PRODUCTS = new Set([
@@ -45,7 +46,7 @@ async function accessToken() {
 async function publisher(path, method = 'GET', body) {
   const token = await accessToken();
   const response = await fetch('https://androidpublisher.googleapis.com/androidpublisher/v3/applications/' +
-    encodeURIComponent(PACKAGE) + '/purchases/' + path, {
+    encodeURIComponent(PACKAGE) + (path.startsWith('orders/') ? '/' : '/purchases/') + path, {
     method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15000),
   });
@@ -125,6 +126,14 @@ function createPlayBilling(firestore, request = publisher) {
     if (verified.active && result.active && !result.acknowledged) {
       await request('subscriptions/' + encodeURIComponent(result.productId) + '/tokens/' +
         encodeURIComponent(token) + ':acknowledge', 'POST', {});
+    }
+    try {
+      await syncPlayOrder(db, request, { purchase, token, uid, products: PRODUCTS, refresh: notification });
+    } catch (err) {
+      // A reporting outage must not block the customer's verified entitlement.
+      // RTDN retries the report write; a later status refresh can also retry.
+      if (notification) throw err;
+      console.error('Play order reporting failed:', err.message);
     }
     return verified;
   }
@@ -231,6 +240,19 @@ function createPlayBilling(firestore, request = publisher) {
           console.info('Authenticated Play test notification received');
           return res.sendStatus(204);
         }
+        const voided = event.voidedPurchaseNotification;
+        if (voided) {
+          if (!firestore.isEnabled()) return res.sendStatus(503);
+          if (!validOrderId(voided.orderId) || typeof voided.purchaseToken !== 'string') return res.sendStatus(204);
+          const ref = firestore.getDb().collection('playOrderRevenue').doc(orderKey(voided.orderId));
+          const previous = await ref.get();
+          if (!previous.exists) return res.sendStatus(204);
+          const order = await request('orders/' + encodeURIComponent(voided.orderId));
+          const record = orderRecord(order, { id: voided.orderId, token: voided.purchaseToken,
+            uid: previous.data().uid, products: PRODUCTS });
+          if (record) await ref.set(record);
+          return res.sendStatus(204);
+        }
         const token = event.subscriptionNotification?.purchaseToken;
         if (!token) return res.sendStatus(204);
         if (!firestore.isEnabled()) return res.sendStatus(503);
@@ -270,4 +292,4 @@ function createPlayBilling(firestore, request = publisher) {
   return { verify, status, register, registerAccount, cancelForDeletion };
 }
 
-module.exports = { createPlayBilling, entitlement, accountId, resolveNotificationAccount };
+module.exports = { createPlayBilling, entitlement, accountId, resolveNotificationAccount, publisher, PRODUCTS };

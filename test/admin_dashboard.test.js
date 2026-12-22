@@ -55,6 +55,10 @@ test('metrics page through accounts, count access and deduplicate INR payments',
       { id: 'other', amount: 12, currency: 'USD', status: 'approved' },
       { id: 'failed', amount: 49, status: 'failed' },
     ],
+    playOrderRevenue: [
+      { id: 'play1', currency: 'INR', minorDigits: 2, amountMinor: 9900, createdAt: now },
+      { id: 'play2', currency: 'USD', minorDigits: 2, amountMinor: 199, createdAt: now },
+    ],
     subscriptions: [
       { id: 'old', uid: 'legacy', status: 'cancelled', updatedAt: '2026-05-01T12:00:00Z' },
       { id: 'current', identifier: 'legacy@example.com', status: 'active', updatedAt: now },
@@ -90,19 +94,21 @@ test('metrics page through accounts, count access and deduplicate INR payments',
   };
 
   const { asOf, ...metrics } = await dashboardSnapshot(firestore, (until) => until === 'future', Date.parse(now));
+  const playTotals = { playGrossRevenuePaise: 9900, playRecordedPayments: 1,
+    playOtherCurrencies: { USD: { amountMinor: 199, minorDigits: 2, recordedPayments: 1 } } };
   assert.ok(Number.isFinite(Date.parse(asOf)));
   assert.deepEqual(metrics, {
     totalUsers: 2, activeUsers: 1, activeDays: 30, freeUsers: 1,
-    proUsers: 1, grossRevenuePaise: 5000, recordedPayments: 2,
+    proUsers: 1, grossRevenuePaise: 14900, recordedPayments: 3,
     googlePlay: { totalUsers: 2, activeUsers: 1, freeUsers: 1, proUsers: 1 },
     playConsole: { asOf: null, totals: {} },
     activeSubscribers: 2,
     activeProUsers: 3,
     periods: {
-      '1m': { totalUsers: 1, grossRevenuePaise: 4900, recordedPayments: 1 },
-      '3m': { totalUsers: 1, grossRevenuePaise: 4900, recordedPayments: 1 },
-      '6m': { totalUsers: 1, grossRevenuePaise: 4900, recordedPayments: 1 },
-      lifetime: { totalUsers: 2, grossRevenuePaise: 5000, recordedPayments: 2 },
+      '1m': { totalUsers: 1, grossRevenuePaise: 14800, recordedPayments: 2, ...playTotals },
+      '3m': { totalUsers: 1, grossRevenuePaise: 14800, recordedPayments: 2, ...playTotals },
+      '6m': { totalUsers: 1, grossRevenuePaise: 14800, recordedPayments: 2, ...playTotals },
+      lifetime: { totalUsers: 2, grossRevenuePaise: 14900, recordedPayments: 3, ...playTotals },
     },
   });
 });

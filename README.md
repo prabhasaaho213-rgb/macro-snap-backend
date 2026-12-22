@@ -32,8 +32,8 @@ pull request to `main`; the rules suite runs as a second job with Java 17.
   leaderboard, friend leagues and the deletion tombstones. The server writes
   here directly for everything the app reads.
 - **Gemini** (`GEMINI_KEY`) — meal vision and the diet plan / chat generations.
-- **Razorpay** (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`) — subscriptions and
-  webhooks; the webhook signature is verified against the raw body.
+- **Razorpay** (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`) — legacy subscription
+  webhooks and cancellation. New checkout is disabled.
 
 ### Data stores
 
@@ -57,9 +57,9 @@ Publisher access, configure authenticated Pub/Sub push at
 separately and confirm receipt. Existing subscriptions without a verifiable
 token need support reconciliation.
 
-The external GitHub APK uses Razorpay. Configure live keys, webhook secret
-and `RAZORPAY_DIRECT_ENABLED`, then run
-`node tools/check_razorpay.js` with credentials securely supplied.
+The GitHub APK does not offer new purchases. Keep the legacy Razorpay keys
+and webhook secret configured securely while existing mandates are active.
+Verify webhook delivery and cancellation before retiring them.
 
 Gemini usage is logged as aggregate token counts. Set the optional input and
 output USD-per-million variables to the actual model and tier prices for

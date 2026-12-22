@@ -177,7 +177,6 @@ Module._load = function (request, parent, isMain) {
 process.env.RAZORPAY_KEY_ID = 'rzp_test_key';
 process.env.RAZORPAY_KEY_SECRET = 'rzp_test_secret';
 process.env.RAZORPAY_WEBHOOK_SECRET = 'test_webhook_secret';
-process.env.RAZORPAY_DIRECT_ENABLED = 'true';
 delete process.env.DATABASE_URL;
 
 const app = require('../server.js');
@@ -497,218 +496,20 @@ test('webhook: non-state events are logged as ignored', async () => {
   assert.equal(lastFsSet((s) => s.path === 'webhookLog/evt_created').data.outcome, 'ignored');
 });
 
-// ── create-subscription ─────────────────────────────────────────────────
-test('direct Razorpay is available only when the separate channel is enabled', async () => {
-  const previous = process.env.RAZORPAY_DIRECT_ENABLED;
-  const previousNodeEnv = process.env.NODE_ENV;
-  const previousKey = process.env.RAZORPAY_KEY_ID;
+test('legacy Razorpay checkout is permanently disabled', async () => {
+  process.env.RAZORPAY_DIRECT_ENABLED = 'true';
   try {
-    process.env.RAZORPAY_DIRECT_ENABLED = 'true';
-    const ready = makeRes();
-    await directConfig(makeReq({}, { as: 'buyer@example.com' }), ready);
-    assert.deepEqual(ready.body, { enabled: true });
-
-    process.env.RAZORPAY_DIRECT_ENABLED = 'false';
-    const blocked = makeRes();
-    await directConfig(makeReq({}, { as: 'buyer@example.com' }), blocked);
-    assert.deepEqual(blocked.body, { enabled: false });
+    const config = makeRes();
+    await directConfig(makeReq({}, { as: 'buyer@example.com' }), config);
+    assert.deepEqual(config.body, { enabled: false });
     const purchase = makeRes();
     await createSubscription(makeReq({ plan_type: 'monthly' }, { as: 'buyer@example.com' }), purchase);
-    assert.equal(purchase.statusCode, 403);
+    assert.equal(purchase.statusCode, 410);
+    assert.equal(purchase.body.error, 'checkout_removed');
     assert.equal(razorpayState.lastCreate, null);
-
-    process.env.RAZORPAY_DIRECT_ENABLED = 'true';
-    process.env.NODE_ENV = 'production';
-    const testKeyBlocked = makeRes();
-    await directConfig(makeReq({}, { as: 'buyer@example.com' }), testKeyBlocked);
-    assert.deepEqual(testKeyBlocked.body, { enabled: false });
-
-    process.env.RAZORPAY_KEY_ID = 'rzp_live_example';
-    const liveReady = makeRes();
-    await directConfig(makeReq({}, { as: 'buyer@example.com' }), liveReady);
-    assert.deepEqual(liveReady.body, { enabled: true });
   } finally {
-    if (previous === undefined) delete process.env.RAZORPAY_DIRECT_ENABLED;
-    else process.env.RAZORPAY_DIRECT_ENABLED = previous;
-    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
-    else process.env.NODE_ENV = previousNodeEnv;
-    if (previousKey === undefined) delete process.env.RAZORPAY_KEY_ID;
-    else process.env.RAZORPAY_KEY_ID = previousKey;
+    delete process.env.RAZORPAY_DIRECT_ENABLED;
   }
-});
-
-test('create-subscription: concurrent requests share one checkout reservation', async () => {
-  let release;
-  let entered;
-  const started = new Promise(resolve => { entered = resolve; });
-  const hold = new Promise(resolve => { release = resolve; });
-  let calls = 0;
-  razorpayState.subscriptionsCreate = async () => {
-    calls++;
-    entered();
-    await hold;
-    return { id: 'sub_concurrent', status: 'created' };
-  };
-  const first = makeRes();
-  const second = makeRes();
-  const request = () => makeReq({ plan_type: 'monthly' }, { as: 'parallel@example.com' });
-  const pending = createSubscription(request(), first);
-  await started;
-  try {
-    await createSubscription(request(), second);
-    assert.equal(second.statusCode, 409);
-    assert.equal(second.body.error, 'checkout_pending');
-  } finally { release(); }
-  await pending;
-  assert.equal(first.statusCode, 200);
-  assert.equal(calls, 1);
-});
-
-test('create-subscription: the TOKEN identity is used — a client-sent phone/email is ignored', async () => {
-  uidMap['spandana@example.com'] = 'uid_email';
-  const res = makeRes();
-  await createSubscription(makeReq({
-    // Any caller could put ANY identifier here; neither may be trusted.
-    phone: '+919876543210',
-    name: 'Spandana',
-    email: 'attacker@example.com',
-  }, { as: 'spandana@example.com' }), res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.subscription_id, 'sub_test_1');
-  assert.equal(res.body.razorpay_key, 'rzp_test_key');
-  // 100 cycles, not 12: Razorpay stops charging at total_count, so 12 quietly
-  // ended Pro (and the renewal) exactly one year after signup.
-  assert.equal(razorpayState.lastCreate.total_count, 100);
-  // The subscription is mapped to the signed-in user, not to the body's phone.
-  assert.equal(razorpayState.lastCreate.notes.phone, 'spandana@example.com');
-  assert.equal(razorpayState.lastCustomer.name, 'Spandana');
-  assert.equal(razorpayState.lastCustomer.email, 'spandana@example.com',
-    'the customer email comes from the verified token');
-  assert.ok(!('contact' in razorpayState.lastCustomer), 'no contact for an email identity');
-  assert.equal(razorpayState.lastCustomer.fail_existing, 0);
-  assert.equal(razorpayState.lastCreate.customer_id, 'cust_test_1');
-  assert.ok(!('customer' in razorpayState.lastCreate), 'customer block must never be sent');
-  assert.ok(!('max_retries' in razorpayState.lastCreate), 'max_retries must never be sent');
-  const mapping = lastFsSet((s) => s.path === 'subscriptions/sub_test_1');
-  assert.equal(mapping.data.phone, 'spandana@example.com');
-  assert.ok(
-    !JSON.stringify(fsSets).includes('+919876543210'),
-    'the body-supplied phone must never reach a stored record'
-  );
-});
-
-test('create-subscription: monthly and yearly charge immediately without an intro', async () => {
-  for (const [plan, amount] of [['monthly', 9900], ['yearly', 99900]]) {
-    const res = makeRes();
-    await createSubscription(makeReq({ plan_type: plan }, { as: 'buyer@example.com' }), res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(res.body.amount, amount);
-    assert.equal(res.body.intro_offer, false);
-    assert.ok(!('addons' in razorpayState.lastCreate));
-    assert.ok(!('start_at' in razorpayState.lastCreate));
-  }
-});
-
-test('create-subscription: a phone identity prefills the customer contact', async () => {
-  uidMap['+919876543210'] = 'uid_phone';
-  const res = makeRes();
-  await createSubscription(makeReq({ phone: '+919876543210', name: 'Spandana' }), res);
-  assert.equal(res.statusCode, 200);
-  assert.equal(razorpayState.lastCreate.notes.phone, '+919876543210');
-  assert.equal(razorpayState.lastCustomer.contact, '+919876543210');
-  assert.equal(lastFsSet((s) => s.path === 'subscriptions/sub_test_1').data.phone, '+919876543210');
-});
-
-test('create-subscription: email login → customer has email, no contact (page asks only for mobile)', async () => {
-  const res = makeRes();
-  await createSubscription(makeReq({
-    phone: 'user@example.com',
-    name: 'User',
-    email: 'user@example.com',
-  }), res);
-  assert.equal(res.statusCode, 200);
-  assert.equal(razorpayState.lastCustomer.email, 'user@example.com');
-  assert.equal(razorpayState.lastCustomer.name, 'User');
-  assert.ok(!('contact' in razorpayState.lastCustomer), 'no contact for an email identifier');
-  assert.equal(razorpayState.lastCreate.customer_id, 'cust_test_1');
-});
-
-test('create-subscription: customer prefill failure never blocks the subscription', async () => {
-  razorpayState.customersCreate = async () => {
-    throw new Error('customer boom');
-  };
-  const res = makeRes();
-  await createSubscription(makeReq({ phone: '+919876543210', email: 'a@b.com' }), res);
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.subscription_id, 'sub_test_1');
-  assert.ok(!('customer_id' in razorpayState.lastCreate), 'subscription proceeds without a customer');
-});
-
-test('create-subscription: Razorpay rejection → generic 500, internals logged not leaked', async () => {
-  razorpayState.subscriptionsCreate = async () => {
-    throw new Error('max_retries is/are not required and should not be sent');
-  };
-  // A third-party error string is not ours to show: Razorpay's internals
-  // must stay in the server log while the client gets a generic failure.
-  // (This test previously asserted the opposite — that the raw text was
-  // echoed back — which is the leak this guards against.)
-  const logged = [];
-  const realError = console.error;
-  console.error = (...args) => { logged.push(JSON.stringify(args)); };
-  let res;
-  try {
-    res = makeRes();
-    await createSubscription(makeReq({ phone: '+919876543210' }), res);
-  } finally {
-    console.error = realError;
-  }
-  assert.equal(res.statusCode, 500, 'the failure must still surface as a 500');
-  assert.equal(res.body.error, 'checkout_unavailable', 'client receives a safe error code');
-  assert.ok(!/max_retries/.test(res.body.error), 'Razorpay internals must NOT reach the client');
-  assert.ok(logged.some((l) => l.includes('provider_create')), 'the failing stage is logged server-side');
-});
-
-// Razorpay will happily create a second auto-charging subscription for the
-// same person, so the guard has to be here or the user is billed twice.
-test('create-subscription: an active subscription is refused with 409', async () => {
-  uidMap['pro@example.com'] = 'uid_pro';
-  fsDocs.users = { uid_pro: { subscribed: true } };
-  const res = makeRes();
-  await createSubscription(makeReq({}, { as: 'pro@example.com' }), res);
-
-  assert.equal(res.statusCode, 409);
-  assert.equal(res.body.error, 'already_subscribed');
-  assert.equal(razorpayState.lastCreate, null, 'no second subscription may be created');
-});
-
-test('create-subscription: expired legacy Play access requires renewal review', async () => {
-  uidMap['legacy-play@example.com'] = 'uid_legacy_play';
-  fsDocs.users = { uid_legacy_play: { play_pro_until_at: new Date(Date.now() - 1000) } };
-  const res = makeRes();
-  await createSubscription(makeReq({}, { as: 'legacy-play@example.com' }), res);
-  assert.equal(res.statusCode, 409);
-  assert.equal(res.body.error, 'legacy_subscription_review_required');
-  assert.equal(razorpayState.lastCreate, null);
-});
-
-// A user in a free trial must still be able to pay before it ends.
-test('create-subscription: a user on trial may still subscribe', async () => {
-  uidMap['trial@example.com'] = 'uid_trial';
-  fsDocs.users = { uid_trial: { trial_started_at: new Date().toISOString() } };
-  const res = makeRes();
-  await createSubscription(makeReq({}, { as: 'trial@example.com' }), res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.subscription_id, 'sub_test_1');
-});
-
-test('create-subscription: no verifiable identity → 400, no payment is created', async () => {
-  const res = makeRes();
-  await createSubscription(makeReq({ phone: '+919876543210' }, { as: null }), res);
-  assert.equal(res.statusCode, 400);
-  assert.equal(res.body.error, 'Identity required');
-  assert.equal(razorpayState.lastCreate, null, 'nothing may be created without an identity');
 });
 
 // ── verify: subscription signature order ────────────────────────────────
@@ -918,41 +719,6 @@ test('subscription/status: a cancelled ex-subscriber is free but NOT intro-eligi
   assert.equal(res.body.subscribed, false);
   assert.equal(res.body.intro_eligible, false,
     'the ₹1 month was spent — the paywall must not promise it again');
-});
-
-// ── intro offer: ₹1 once per ACCOUNT ─────────────────────────────────────
-// Every subscription app limits its intro price with a durable per-account
-// record (Spotify: never again; YouTube: 6-month window; Apple: one per
-// subscription group). Razorpay has no such check, so ours lives in the
-// users doc and this is what stops cancel → re-subscribe costing ₹1 forever.
-
-test('create-subscription: a returning account pays ₹49 from day one — no ₹1 addon', async () => {
-  uidMap['returner@example.com'] = 'uid_ret';
-  fsDocs.users = { uid_ret: { intro_used: true } };
-  const res = makeRes();
-  await createSubscription(makeReq({}, { as: 'returner@example.com' }), res);
-
-  assert.equal(res.statusCode, 200);
-  const created = razorpayState.lastCreate;
-  assert.ok(!('addons' in created), 'no ₹1 addon for an account that used it');
-  assert.ok(!('start_at' in created), 'the first ₹49 cycle starts immediately');
-  assert.equal(created.plan_id, 'plan_test_1', 'the ₹49 plan still bills');
-  assert.equal(res.body.intro_offer, false);
-  assert.equal(res.body.amount, 9900);
-});
-
-test('create-subscription: a legacy payer (payment record, no flag) does not get ₹1 again', async () => {
-  // Accounts that paid before intro_used existed: their payment record is
-  // the proof, so the flag's absence must not re-open the intro price.
-  uidMap['legacy@example.com'] = 'uid_leg';
-  fsDocs.payments = { pay_old: { identifier: 'legacy@example.com', status: 'approved' } };
-  const res = makeRes();
-  await createSubscription(makeReq({}, { as: 'legacy@example.com' }), res);
-
-  assert.equal(res.statusCode, 200);
-  const created = razorpayState.lastCreate;
-  assert.ok(!('addons' in created), 'a previous payer must never be re-offered ₹1');
-  assert.equal(res.body.intro_offer, false);
 });
 
 test('webhook: the first charge marks the ₹1 intro as used', async () => {
