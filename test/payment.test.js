@@ -590,6 +590,21 @@ test('verify: nothing persisted → 202, never success', async () => {
   }
 });
 
+test('verify: a captured payment cannot reactivate a cancelled mandate', async () => {
+  razorpayState.subscriptionsFetch = async (id) => ({ id, status: 'cancelled' });
+  const signature = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+    .update('pay_cancelled|sub_cancelled').digest('hex');
+  const res = makeRes();
+  await verify(makeReq({
+    razorpay_subscription_id: 'sub_cancelled',
+    razorpay_payment_id: 'pay_cancelled',
+    razorpay_signature: signature,
+  }, { as: 'owner@example.com' }), res);
+  assert.equal(res.statusCode, 409);
+  assert.equal(res.body.error, 'subscription_not_active');
+  assert.equal(lastFsSet((entry) => entry.path.startsWith('users/')), undefined);
+});
+
 test('verify: wrong signature order (subscription_id|payment_id) is rejected', async () => {
   razorpayState.paymentsFetch = async (id) => ({ id, amount: 2900, notes: { phone: 'pay@example.com' } });
   const sig = crypto
@@ -648,9 +663,9 @@ test('verify: no notes and no mapping falls back to the verified token', async (
     razorpay_signature: sig,
   }, { as: 'bare@example.com' }), res);
 
-  assert.equal(res.statusCode, 200);
-  const user = lastFsSet((s) => s.path === 'users/uid_bareexamplecom');
-  assert.equal(user.data.subscribed, true);
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.body.error, 'Payment owner unavailable');
+  assert.equal(lastFsSet((s) => s.path === 'users/uid_bareexamplecom'), undefined);
 });
 
 // The mapping names the owner, so a different signed-in account must not be

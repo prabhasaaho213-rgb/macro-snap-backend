@@ -291,7 +291,7 @@ service cloud.firestore {
     match /userPreferences/{uid} {
       allow read: if signedIn() && isOwner(uid);
       allow write: if signedIn() && isOwner(uid)
-        && request.resource.data.size() <= 10;
+        && request.resource.data.size() <= 30;
     }
 
     // ─── deletedAccounts/{fingerprint} — deletion tombstones ───────────

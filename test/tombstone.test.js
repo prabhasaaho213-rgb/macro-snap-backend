@@ -19,6 +19,7 @@ const fsCommits = []; // operations per commit()
 const firestoreStub = {
   init: () => true,
   isEnabled: () => true,
+  getAdmin: () => ({ auth: () => ({ deleteUser: async () => true }) }),
   resolveUid: async () => null,
   get: async (path) => {
     const [col, id] = path.split('/');

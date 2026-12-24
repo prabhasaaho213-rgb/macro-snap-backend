@@ -18,6 +18,7 @@ const uidMap = { 'u1@test.com': 'uid1', '9999999999': 'uid2' };
 const firestoreStub = {
   init: () => true,
   isEnabled: () => true,
+  getAdmin: () => ({ auth: () => ({ deleteUser: async () => true }) }),
   resolveUid: async (id) => (id && uidMap[id.toLowerCase()]) || null,
   set: async (path, data, opts) => {
     fsSets.push({ path, data, opts });

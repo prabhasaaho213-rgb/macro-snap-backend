@@ -7,6 +7,8 @@ service on Vercel and answers JSON only.
 
 ## Run it
 
+Use Node.js 24 (24.12 or newer) for the backend and rules tests. The version is pinned in package.json for Vercel deployments.
+
 ```bash
 npm install
 cp .env.example .env      # then fill in the values

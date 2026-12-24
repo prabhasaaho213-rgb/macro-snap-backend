@@ -374,3 +374,15 @@ test('billing tokens and submitted products are inaccessible to clients', async 
     await assertFails(ref.set({ uid: 'uid-a' }));
   }
 });
+
+test('account preferences accept the complete client profile payload', async () => {
+  const db = asUser('preferences-user');
+  const payload = {
+    name: 'Alex', nickname: 'Alex', photo_url: 'avatar-1',
+    email: 'alex@example.com', height: 175, weight: 72,
+    heightUnit: 'cm', weightUnit: 'kg', age: 25, sex: 'male',
+    goal: 'maintain', activityLevel: 'moderate', diet: 'vegetarian',
+  };
+  await assertSucceeds(db.doc('userPreferences/preferences-user').set(payload));
+  await assertFails(db.doc('userPreferences/other-user').set(payload));
+});

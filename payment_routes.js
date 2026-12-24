@@ -93,6 +93,17 @@ function registerPaymentRoutes(app, {
       if (razorpay_subscription_id && payment.subscription_id && payment.subscription_id !== razorpay_subscription_id) {
         return res.status(400).json({ error: 'Payment subscription mismatch' });
       }
+      // A captured historical payment can be replayed after cancellation.
+      // Verify the live mandate before granting any subscription entitlement.
+      if (!razorpay_subscription_id) {
+        return res.status(410).json({ error: 'legacy_order_activation_unavailable' });
+      }
+      const liveSubscription = await razorpay.subscriptions.fetch(razorpay_subscription_id);
+      if (liveSubscription.status !== 'active' ||
+          (Number.isFinite(Number(liveSubscription.current_end)) &&
+           Number(liveSubscription.current_end) * 1000 <= Date.now())) {
+        return res.status(409).json({ error: 'subscription_not_active' });
+      }
 
       // ── Who owns this payment? ──────────────────────────────────────────
       // This used to REQUIRE payment.notes.phone and answer 400 without it.
@@ -124,6 +135,15 @@ function registerPaymentRoutes(app, {
       }
       if (!ownerPhone && typeof payment.notes?.phone === 'string' && payment.notes.phone) {
         ownerPhone = payment.notes.phone;
+      }
+      if (!ownerUid && typeof liveSubscription.notes?.uid === 'string') {
+        ownerUid = liveSubscription.notes.uid;
+      }
+      if (!ownerPhone && typeof liveSubscription.notes?.phone === 'string') {
+        ownerPhone = liveSubscription.notes.phone;
+      }
+      if (!ownerUid && !ownerPhone) {
+        return res.status(403).json({ error: 'Payment owner unavailable' });
       }
       if (!ownerPhone && payment.subscription_id) {
         try {

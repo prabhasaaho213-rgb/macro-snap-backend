@@ -681,58 +681,14 @@ test('analyze: a real identification is still charged (the refund is not a free 
 // guard never fired on the live path.
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-test('referral/apply: grants ~30 days of Pro and never writes a permanent flag', async () => {
-  fsDocs.referrals = { ABCD: { uid: 'uidB' } }; // uidB owns the code
+test('referral/apply: retired endpoints cannot grant Pro', async () => {
+  fsDocs.referrals = { ABCD: { uid: 'uidB' } };
   const res = makeRes();
   await callRoute('post', '/referral/apply', makeReq({ body: { code: 'abcd' } }, 'token-a'), res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.subscribed, true, 'the app reads this field as the reward');
-
-  const proUntil = Date.parse(res.body.pro_until);
-  assert.ok(proUntil > Date.now() + 28 * DAY_MS && proUntil <= Date.now() + 31 * DAY_MS,
-    'the reward must be about 30 days, not forever');
-
-  // THE BUG BEING FIXED: a permanent `subscribed: true` must never be written.
-  assert.notEqual(fsDocs.users.uidA.subscribed, true,
-    'a referral must not grant permanent Pro');
-  assert.equal(fsDocs.users.uidA.referredBy, 'ABCD');
-  assert.ok(fsDocs.users.uidB.pro_until, 'the referrer earns the window too');
-  assert.ok(fsDocs.users.uidA.pro_until_at instanceof Date,
-    'Firestore rules need a timestamp for the invitee entitlement');
-  assert.ok(fsDocs.users.uidB.pro_until_at instanceof Date,
-    'Firestore rules need a timestamp for the referrer entitlement');
-  assert.notEqual(fsDocs.users.uidB.subscribed, true,
-    'the referrer is capped too — one code must not buy forever Pro');
-});
-
-test('referral/apply: a code cannot be applied twice (Firestore is the guard)', async () => {
-  fsDocs.referrals = { ABCD: { uid: 'uidB' } };
-  const first = makeRes();
-  await callRoute('post', '/referral/apply', makeReq({ body: { code: 'abcd' } }, 'token-a'), first);
-  assert.equal(first.statusCode, 200);
-
-  const second = makeRes();
-  await callRoute('post', '/referral/apply', makeReq({ body: { code: 'ABCD' } }, 'token-a'), second);
-  assert.equal(second.statusCode, 400);
-  assert.equal(second.body.error, 'Already used a referral code');
-  assert.ok(Date.parse(fsDocs.users.uidB.pro_until) <= Date.now() + 31 * DAY_MS,
-    'the referrer earns ONE window, not one per submission');
-});
-
-test('referral/apply: your own code is rejected on the Firestore path', async () => {
-  // The old guard compared the referrer's PHONE, which is NULL when Postgres
-  // is absent, against a non-null identifier — so it could never fire here.
-  fsDocs.referrals = { OWN: { uid: 'uidA' } };
-  const res = makeRes();
-  await callRoute('post', '/referral/apply', makeReq({ body: { code: 'own' } }, 'token-a'), res);
-
-  assert.equal(res.statusCode, 400);
-  assert.equal(res.body.error, 'Cannot use your own code');
-  // The whole `users` collection must still be untouched — the guard fires
-  // before any write, so there is no users doc to assert on.
-  assert.ok(!fsDocs.users || fsDocs.users.uidA === undefined,
-    'nothing may be granted to a self-referral');
+  assert.equal(res.statusCode, 410);
+  assert.equal(res.body.error, 'referral_rewards_discontinued');
+  assert.ok(!fsDocs.users || fsDocs.users.uidA === undefined);
+  assert.ok(!fsDocs.users || fsDocs.users.uidB === undefined);
 });
 
 test('subscription/status: a live referral window is Pro, an expired one is not', async () => {

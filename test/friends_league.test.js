@@ -34,8 +34,10 @@ function docRef(path) {
       const data = store.get(path);
       return { exists: data !== undefined, data: () => data };
     },
-    async set(data) {
-      store.set(path, { ...data });
+    async set(data, opts = {}) {
+      store.set(path, opts.merge
+        ? { ...(store.get(path) || {}), ...data }
+        : { ...data });
     },
     async delete() {
       store.delete(path);
@@ -47,6 +49,13 @@ function docRef(path) {
 function collectionRef(path) {
   return {
     doc: (id) => docRef(path + '/' + id),
+    async listDocuments() {
+      const ids = new Set();
+      for (const key of store.keys()) {
+        if (key.startsWith(path + '/')) ids.add(key.slice(path.length + 1).split('/')[0]);
+      }
+      return [...ids].map((id) => docRef(path + '/' + id));
+    },
     async get() {
       return { docs: docsUnder(path), empty: docsUnder(path).length === 0 };
     },
@@ -70,7 +79,8 @@ const db = {
     const writes = [];
     const result = await work({
       get: (ref) => ref.get(),
-      set: (ref, data) => writes.push(() => ref.set(data)),
+      delete: (ref) => writes.push(() => ref.delete()),
+      set: (ref, data, opts) => writes.push(() => ref.set(data, opts)),
     });
     for (const write of writes) await write();
     return result;
@@ -362,6 +372,33 @@ test('the board is private to its members', async () => {
   assert.equal(store.get('friendIndex/uid2'), undefined);
 });
 
+test('a suspended user cannot create, join, or open a league', async () => {
+  store.set('leaderboardModeration/uid2', { suspended: true });
+  asUser('uid2', 'b@example.com');
+  proUser('uid2', 'Ravi');
+  const created = makeRes();
+  await routes.post['/friends/league'](makeReq({ name: 'Blocked' }), created);
+  assert.equal(created.statusCode, 403);
+  assert.equal(created.body.error, 'leaderboard_suspended');
+
+  store.delete('leaderboardModeration/uid2');
+  asUser('uid1', 'a@example.com');
+  proUser('uid1', 'Asha');
+  const league = await createLeague();
+  store.set('leaderboardModeration/uid2', { suspended: true });
+  asUser('uid2', 'b@example.com');
+  proUser('uid2', 'Ravi');
+  const joined = makeRes();
+  await routes.post['/friends/join'](makeReq({ code: league.code }), joined);
+  assert.equal(joined.statusCode, 403);
+  assert.equal(joined.body.error, 'leaderboard_suspended');
+  assert.equal(store.get('friendLeagues/' + league.id + '/members/uid2'), undefined);
+  const open = makeRes();
+  await routes.post['/friends/open-squad'](makeReq({}), open);
+  assert.equal(open.statusCode, 403);
+  assert.equal(open.body.error, 'leaderboard_suspended');
+});
+
 test('syncing writes one server-scored row per league', async () => {
   const league = await createLeague();
   const today = lb.todayKey();
@@ -401,10 +438,14 @@ test('leaving hands the league on, and the last member deletes it', async () => 
   const league = await createLeague();
   asUser('uid2', 'b@example.com');
   proUser('uid2', 'Ravi');
+  const join = makeRes();
   await routes.post['/friends/join'](
     makeReq({ code: league.code, displayName: 'Ravi' }),
-    makeRes()
+    join
   );
+  assert.equal(join.statusCode, 200, JSON.stringify(join.body));
+  assert.equal(store.get('friendLeagues/' + league.id).ownerUid, 'uid1');
+  assert.ok(store.get('friendLeagues/' + league.id + '/members/uid2'));
 
   // The owner leaves: the remaining member inherits it.
   asUser('uid1', 'a@example.com');

@@ -15,11 +15,17 @@ const playBilling = createPlayBilling(firestore);
 const { registerFoodCatalog } = require('./food_catalog');
 const { registerTextLog } = require('./text_log');
 const lb = require('./leaderboard');
+const { maintainFriendLeagues } = require('./friend_maintenance');
 
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
 
 const app = express();
+// Vercel terminates requests at its trusted proxy. Do not trust arbitrary
+// forwarded headers on a directly exposed self-hosted server.
+if (process.env.VERCEL === '1' && typeof app.set === 'function') {
+  app.set('trust proxy', 1);
+}
 
 // ─── Security headers ─────────────────────────────────────────────────
 // helmet owns the baseline now: it sets the same headers this file used to
@@ -1832,124 +1838,8 @@ app.get('/me/referral-code', requireAuth, async (req, res) => {
 // Now the Firestore transaction is the authority: it checks "already used"
 // and grants the window in one atomic step, and self-referral is blocked by
 // UID as well as by identifier.
-const REFERRAL_PRO_DAYS = 30;
-
-// Later of two Pro end dates — extending a Pro window must never shorten one
-// the user already has (paid, an earlier referral, ...).
-function laterOfProUntil(a, b) {
-  const ta = Date.parse(a || '') || 0;
-  const tb = Date.parse(b || '') || 0;
-  return new Date(Math.max(ta, tb)).toISOString();
-}
-
-app.post('/referral/apply', requireAuth, rateLimit('/referral/apply'), async (req, res) => {
-  try {
-    const { code } = req.body;
-    const id = identityOf(req);
-    // The reward is applied to the signed-in account, never to a phone/email
-    // the client claims.
-    const phone = id.identifier;
-    const upper = typeof code === 'string' ? code.trim().toUpperCase() : '';
-    if (!phone || !upper) return res.status(400).json({ error: 'Phone and code required' });
-
-    let referrerPhone = null;
-    let referrerUid = null;
-
-    // The Firestore referrals index is the live path; Postgres is legacy.
-    if (firestore.isEnabled()) {
-      try {
-        const refDoc = await firestore.getDb().collection('referrals').doc(upper).get();
-        if (refDoc.exists) referrerUid = refDoc.data().uid || null;
-      } catch (_) {}
-    }
-    if (!referrerUid) {
-      const referrer = await dbq('SELECT phone FROM users WHERE referral_code = $1', [upper]);
-      if (referrer.rows[0]?.phone) {
-        referrerPhone = referrer.rows[0].phone;
-        referrerUid = await firestore.resolveUid(referrerPhone);
-      }
-    }
-    if (!referrerPhone && !referrerUid) return res.status(404).json({ error: 'Invalid referral code' });
-
-    // Self-referral: blocked by UID (authoritative on Firestore) as well as by
-    // identifier, so the Firestore-only path can no longer slip through.
-    if ((referrerUid && id.uid && referrerUid === id.uid) ||
-        (referrerPhone && referrerPhone === phone)) {
-      return res.status(400).json({ error: 'Cannot use your own code' });
-    }
-
-    const proUntil = new Date(Date.now() + REFERRAL_PRO_DAYS * 24 * 60 * 60 * 1000).toISOString();
-
-    // Legacy deployments: this check has to happen BEFORE the Firestore grant,
-    // not after, or a Postgres-only user could be granted and then rejected.
-    if (dbAvailable && phone) {
-      const newUser = await dbq('SELECT referred_by FROM users WHERE phone = $1', [phone]);
-      if (newUser.rows[0]?.referred_by) {
-        return res.status(400).json({ error: 'Already used a referral code' });
-      }
-    }
-
-    // Firestore is authoritative. ONE transaction does the check and the
-    // grant, so the guard cannot be skipped when Postgres is absent, and two
-    // concurrent submissions cannot both win. A transaction failure fails
-    // closed: no reward is granted.
-    if (firestore.isEnabled() && id.uid) {
-      const db = firestore.getDb();
-      let alreadyUsed = false;
-      await db.runTransaction(async (tx) => {
-        const myRef = db.collection('users').doc(id.uid);
-        const myDoc = await tx.get(myRef);
-        const mine = (myDoc.exists ? myDoc.data() : {}) || {};
-        if (mine.referredBy || mine.referred_by) {
-          alreadyUsed = true;
-          return;
-        }
-        tx.set(myRef, {
-          referredBy: upper,
-          pro_until: laterOfProUntil(mine.pro_until, proUntil),
-          pro_until_at: new Date(laterOfProUntil(mine.pro_until, proUntil)),
-        }, { merge: true });
-
-        // The referrer is rewarded only once the invitee has actually
-        // redeemed, so a code cannot be farmed from a second account.
-        if (referrerUid) {
-          const theirRef = db.collection('users').doc(referrerUid);
-          const theirDoc = await tx.get(theirRef);
-          const theirs = (theirDoc.exists ? theirDoc.data() : {}) || {};
-          const referrerProUntil = laterOfProUntil(theirs.pro_until, proUntil);
-          tx.set(theirRef, {
-            pro_until: referrerProUntil,
-            pro_until_at: new Date(referrerProUntil),
-          }, { merge: true });
-        }
-      });
-      if (alreadyUsed) return res.status(400).json({ error: 'Already used a referral code' });
-    }
-
-    // Legacy Postgres mirror. It records the referral and the WINDOW — never a
-    // permanent `subscribed = true`, which is the bug being fixed here.
-    if (dbAvailable && phone) {
-      await dbq('UPDATE users SET referred_by = $1 WHERE phone = $2', [upper, phone]);
-      await dbq(
-        'UPDATE users SET pro_until = GREATEST(COALESCE(pro_until, NOW()), $1::timestamptz) WHERE phone = $2',
-        [proUntil, phone]
-      );
-      if (referrerPhone) {
-        await dbq(
-          'UPDATE users SET pro_until = GREATEST(COALESCE(pro_until, NOW()), $1::timestamptz) WHERE phone = $2',
-          [proUntil, referrerPhone]
-        );
-      }
-    }
-
-    res.json({
-      subscribed: true,
-      referrer: referrerPhone || 'referred',
-      pro_until: proUntil,
-    });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
+app.post('/referral/apply', requireAuth, rateLimit('/referral/apply'), (req, res) => {
+  return res.status(410).json({ error: 'referral_rewards_discontinued' });
 });
 
 app.get('/meals/:phone', requireAuth, async (req, res) => {
@@ -2686,6 +2576,25 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
   return { dayPoints, weekPoints, stepLog };
 }
 
+// Reconcile late Sunday logs on Monday/Tuesday. Only update rows that already
+// exist, so this cannot rejoin a board or recreate a removed membership.
+async function reconcilePriorWeek(db, uid, body, week, today, pro, moderation, refsFor) {
+  if (today > lb.addDays(week.dates[0], 1)) return;
+  const previous = lb.isoWeek(Date.now() - 7 * 86400000);
+  const refs = refsFor(previous);
+  const snapshots = await Promise.all(refs.map((ref) => ref.get()));
+  const existing = refs.filter((_, i) => snapshots[i].exists);
+  if (!existing.length) return;
+  const scored = await scoreWeekFacts(db, uid, body, previous, previous.dates[6],
+    pro ? null : FREE_STEP_CAP);
+  await writeStepDays(db, uid, scored.stepLog);
+  const points = moderation?.resetWeek === previous.week ? 0 : scored.weekPoints;
+  await Promise.all(existing.map((ref) => db.runTransaction(async (tx) => {
+    const current = await tx.get(ref);
+    if (current.exists) tx.set(ref, { points, updatedAt: new Date() }, { merge: true });
+  })));
+}
+
 app.post(
   '/leaderboard/sync',
   requireAuth,
@@ -2744,7 +2653,7 @@ app.post(
         finalState = lb.stateKey(meta.stateKey) || state;
         finalDistrict = lb.slug(meta.districtKey || '') || district;
         locationLocked = true;
-      } else if (!sameArea) {
+      } else if (meta && !sameArea) {
         moves = Math.min(moves + 1, MAX_MOVES_PER_WEEK);
       }
 
@@ -2754,6 +2663,15 @@ app.post(
       // tier's step ceiling is enforced server-side too: a modified client
       // must not be able to buy the whole 100 movement points.
       const pro = await isProAccount(id);
+      // A final Sunday log can arrive after the week rolls over. Refresh
+      // existing prior-week rows during the first two days of the new week.
+      try {
+        await reconcilePriorWeek(db, uid, body, week, today, pro, moderation,
+          (previous) => scopes.map((scope) => db.collection('leaderboard')
+            .doc(previous.week).collection('scopes').doc(scope).collection('entries').doc(uid)));
+      } catch (e) {
+        console.error('[leaderboard] prior week refresh failed:', e && e.message);
+      }
       const { dayPoints, weekPoints: scoredWeekPoints, stepLog } = await scoreWeekFacts(
         db,
         uid,
@@ -2833,16 +2751,14 @@ app.post(
       if (previousState && previousDistrict) {
         for (const scope of lb.boardsFor(previousState, previousDistrict)) {
           if (scopes.includes(scope)) continue;
-          ops.push({
-            ref: db
-              .collection('leaderboard')
-              .doc(week.week)
-              .collection('scopes')
-              .doc(scope)
-              .collection('entries')
-              .doc(uid),
-            del: true,
-          });
+          for (let offset = 0; offset < 4; offset++) {
+            const oldWeek = lb.isoWeek(Date.now() - offset * 7 * 86400000).week;
+            ops.push({
+              ref: db.collection('leaderboard').doc(oldWeek)
+                .collection('scopes').doc(scope).collection('entries').doc(uid),
+              del: true,
+            });
+          }
         }
       }
       await commitOps(db, ops);
@@ -3023,6 +2939,7 @@ app.post('/leaderboard/leave', requireAuth, async (req, res) => {
     await firestore.set(LEADERBOARD_META + '/' + uid, {
       ...(meta || {}),
       joined: false,
+      moves: meta?.week === week ? (Number(meta.moves) || 0) : 0,
       week,
       updatedAt: new Date(),
     });
@@ -3104,31 +3021,9 @@ async function isProAccount(id) {
   return ent.subscribed === true;
 }
 
-// Days of Pro granted to a free account that joins through an invite, or 0.
-//
-// An invite is the highest-intent moment a free account will ever have, and
-// the old answer was a paywall. Off unless INVITE_TRIAL_DAYS is set: this is a
-// pricing decision, so the code ships inert and the owner turns it on.
-const INVITE_TRIAL_DAYS = Math.max(0, Number(process.env.INVITE_TRIAL_DAYS) || 0);
-
-async function grantInviteTrial(uid) {
-  if (!(INVITE_TRIAL_DAYS > 0) || !uid || !firestore.isEnabled()) return 0;
-  try {
-    const ref = firestore.getDb().collection('users').doc(uid);
-    const doc = await ref.get();
-    const d = (doc.exists ? doc.data() : {}) || {};
-    // One window per ACCOUNT, so reinstalling does not farm trials.
-    if (d.invite_trial_used === true) return 0;
-    const until = new Date(Date.now() + INVITE_TRIAL_DAYS * 86400000);
-    await ref.set(
-      { pro_until: until, invite_trial_used: true },
-      { merge: true }
-    );
-    return INVITE_TRIAL_DAYS;
-  } catch (e) {
-    console.error('[friends] invite trial failed:', e && e.message);
-    return 0;
-  }
+async function isLeaderboardSuspended(uid) {
+  const snap = await firestore.getDb().collection('leaderboardModeration').doc(uid).get();
+  return snap.exists && snap.data()?.suspended === true;
 }
 
 // Members who arrived through an invite, newest first — what the inviter sees
@@ -3251,18 +3146,54 @@ async function listFriendLeagues(uid) {
 }
 
 async function removeFriendLeague(leagueId, code) {
-  try {
-    const db = firestore.getDb();
-    const ref = db.collection(FRIEND_LEAGUE).doc(leagueId);
-    if (typeof db.recursiveDelete === 'function') {
-      await db.recursiveDelete(ref);
-    } else {
-      await ref.delete();
-    }
-  } catch (e) {
-    console.error('[friends] league delete failed:', e && e.message);
+  const db = firestore.getDb();
+  const ref = db.collection(FRIEND_LEAGUE).doc(leagueId);
+  if (code && !await firestore.del(FRIEND_CODES + '/' + code)) {
+    throw new Error('Could not remove friend league code');
   }
-  if (code) await firestore.del(FRIEND_CODES + '/' + code);
+  if (typeof db.recursiveDelete === 'function') {
+    await db.recursiveDelete(ref);
+  } else {
+    await ref.delete();
+  }
+}
+
+// Remove a member and adjust the capacity counter in the same transaction.
+// The league document serializes joins and removals. Closing leagues reject
+// joins while their remaining subcollections are being removed.
+async function removeFriendMembership(leagueId, uid) {
+  const db = firestore.getDb();
+  const leagueRef = db.collection(FRIEND_LEAGUE).doc(leagueId);
+  const memberRef = leagueRef.collection('members').doc(uid);
+  const result = await db.runTransaction(async (tx) => {
+    const [league, member, members] = await Promise.all([
+      tx.get(leagueRef), tx.get(memberRef), tx.get(leagueRef.collection('members')),
+    ]);
+    const data = league.data();
+    if (!member.exists) return data?.closing ? { code: data.code } : null;
+    const remaining = members.docs.filter((m) => m.id !== uid)
+      .sort((a, b) => joinedMs(a.data()?.joinedAt) - joinedMs(b.data()?.joinedAt));
+    tx.delete(memberRef);
+    if (!data) return null;
+    if (remaining.length === 0) {
+      tx.set(leagueRef, { memberCount: 0, closing: true }, { merge: true });
+      return { code: data.code };
+    }
+    const patch = { memberCount: remaining.length };
+    if (data.ownerUid === uid) patch.ownerUid = remaining[0].id;
+    tx.set(leagueRef, patch, { merge: true });
+    return null;
+  });
+  if (result) {
+    await removeFriendLeague(leagueId, result.code);
+    return;
+  }
+  // Remove this account's historical rows too, including weeks whose parent
+  // document was never explicitly created. Retrying is safe after a failure.
+  const weeks = await leagueRef.collection('weeks').listDocuments();
+  for (const week of weeks) {
+    await week.collection('entries').doc(uid).delete();
+  }
 }
 
 // ─── Friends-league invite links ──────────────────────────────────────────
@@ -3369,6 +3300,9 @@ app.post('/friends/league', requireAuth, rateLimit('/friends/league'), async (re
     if (!uid) return res.status(400).json({ error: 'identity_required' });
     if (!firestore.isEnabled()) {
       return res.status(503).json({ error: 'friends_unavailable' });
+    }
+    if (await isLeaderboardSuspended(uid)) {
+      return res.status(403).json({ error: 'leaderboard_suspended' });
     }
     if (!(await isProAccount(id))) {
       return res.status(403).json({ error: 'pro_required' });
@@ -3491,84 +3425,54 @@ app.post('/friends/join', requireAuth, rateLimit('/friends/join'), async (req, r
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const code = normalizeFriendCode(body.code);
     if (!code) return res.status(400).json({ error: 'invalid_code' });
-    let trialDays = 0;
-    if (!(await isProAccount(id))) {
-      // A free account that came here through an invite gets the configured
-      // window instead of a paywall — one per account, and 0 (paywall) when
-      // INVITE_TRIAL_DAYS is unset.
-      trialDays = await grantInviteTrial(uid);
-      if (!trialDays) return res.status(403).json({ error: 'pro_required' });
-    }
-
-    const pointer = await firestore.get(FRIEND_CODES + '/' + code);
-    const leagueId =
-      pointer && typeof pointer.leagueId === 'string' ? pointer.leagueId : null;
-    const league = leagueId
-      ? await firestore.get(FRIEND_LEAGUE + '/' + leagueId)
-      : null;
-    if (!leagueId || !league) {
-      return res.status(404).json({ error: 'code_not_found' });
-    }
-
+    const db = firestore.getDb();
+    const pro = await isProAccount(id);
     const week = lb.isoWeek().week;
-    const ids = await friendIndexIds(uid);
-    if (ids.includes(leagueId)) {
-      return res.json({
-        ok: true,
-        alreadyMember: true,
-        league: await friendLeagueView(leagueId, league, week, uid),
-      });
-    }
-    if (ids.length >= FRIEND_MAX_LEAGUES) {
-      return res.status(409).json({
-        error: 'too_many_leagues',
-        limit: FRIEND_MAX_LEAGUES,
-      });
-    }
-
-    const members = await friendMembers(leagueId);
-    if (members.length >= FRIEND_MAX_MEMBERS) {
-      return res.status(409).json({ error: 'league_full' });
-    }
-
-    const joinerName = lb.publicName(
-      typeof body.displayName === 'string' ? body.displayName : ''
-    );
+    const joinerName = lb.publicName(body.displayName);
     const joinerAvatar = lb.publicAvatar(body.avatar);
-    await firestore.set(FRIEND_LEAGUE + '/' + leagueId + '/members/' + uid, {
-      uid,
-      name: joinerName,
-      avatar: joinerAvatar,
-      joinedAt: new Date(),
-      // How this member arrived: what the inviter's "joined with your invite"
-      // line is built from.
-      via: 'invite',
-      invitedByCode: code,
+    const pointerRef = db.collection(FRIEND_CODES).doc(code);
+    const indexRef = db.collection(FRIEND_INDEX).doc(uid);
+    const moderationRef = db.collection('leaderboardModeration').doc(uid);
+    const result = await db.runTransaction(async (tx) => {
+      const [pointer, index, moderation] = await Promise.all([
+        tx.get(pointerRef), tx.get(indexRef), tx.get(moderationRef),
+      ]);
+      if (moderation.data()?.suspended === true) return { error: 'leaderboard_suspended' };
+      const leagueId = pointer.data()?.leagueId;
+      if (typeof leagueId !== 'string') return { error: 'code_not_found' };
+      const leagueRef = db.collection(FRIEND_LEAGUE).doc(leagueId);
+      const memberRef = leagueRef.collection('members').doc(uid);
+      const [league, member] = await Promise.all([tx.get(leagueRef), tx.get(memberRef)]);
+      if (!league.exists || league.data()?.closing) return { error: 'code_not_found' };
+      const ids = Array.isArray(index.data()?.ids)
+        ? [...new Set(index.data().ids.filter(v => typeof v === 'string'))] : [];
+      if (member.exists) return { leagueId, alreadyMember: true, trialDays: 0 };
+      if (ids.length >= FRIEND_MAX_LEAGUES) return { error: 'too_many_leagues' };
+      const count = Number(league.data()?.memberCount) || 0;
+      if (count >= FRIEND_MAX_MEMBERS) return { error: 'league_full' };
+      if (!pro) return { error: 'pro_required' };
+      const trialDays = 0;
+      tx.set(memberRef, { uid, name: joinerName, avatar: joinerAvatar,
+        joinedAt: new Date(), via: 'invite', invitedByCode: code });
+      tx.set(leagueRef.collection('weeks').doc(week).collection('entries').doc(uid),
+        { uid, name: joinerName, avatar: joinerAvatar, points: 0, week, updatedAt: new Date() });
+      tx.set(leagueRef, { memberCount: count + 1 }, { merge: true });
+      tx.set(indexRef, { ids: [...new Set([...ids, leagueId])], updatedAt: new Date() });
+      return { leagueId, alreadyMember: false, trialDays };
     });
-    // A zero row now, so a new member appears on the board immediately.
-    await firestore.set(
-      FRIEND_LEAGUE + '/' + leagueId + '/weeks/' + week + '/entries/' + uid,
-      {
-        uid,
-        name: joinerName,
-        avatar: joinerAvatar,
-        points: 0,
-        week,
-        updatedAt: new Date(),
-      }
-    );
-    await firestore.set(
-      FRIEND_LEAGUE + '/' + leagueId,
-      { memberCount: members.length + 1 },
-      { merge: true }
-    );
-    await saveFriendIndexIds(uid, [...ids, leagueId]);
-
+    if (result.error) {
+      const status = result.error === 'code_not_found' ? 404 :
+        ['pro_required', 'leaderboard_suspended'].includes(result.error) ? 403 : 409;
+      return res.status(status).json({ error: result.error });
+    }
+    const { leagueId, trialDays, alreadyMember } = result;
+    const league = await firestore.get(FRIEND_LEAGUE + '/' + leagueId);
     const fresh =
       (await firestore.get(FRIEND_LEAGUE + '/' + leagueId)) || league;
     res.json({
       ok: true,
       trialDays,
+      alreadyMember,
       league: await friendLeagueView(leagueId, fresh, week, uid),
     });
   } catch (e) {
@@ -3601,6 +3505,9 @@ app.post('/friends/open-squad', requireAuth, rateLimit('/friends/join'), async (
     const uid = id.uid;
     if (!uid) return res.status(400).json({ error: 'identity_required' });
     if (!firestore.isEnabled()) return res.status(503).json({ error: 'friends_unavailable' });
+    if (await isLeaderboardSuspended(uid)) {
+      return res.status(403).json({ error: 'leaderboard_suspended' });
+    }
     if (!(await isProAccount(id))) return res.status(403).json({ error: 'pro_required' });
     const week = lb.isoWeek().week;
     const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
@@ -3629,6 +3536,7 @@ app.post('/friends/open-squad', requireAuth, rateLimit('/friends/join'), async (
           typeof v === 'string' && (!v.startsWith(OPEN_SQUAD_PREFIX) || v === leagueId)))]
         : [];
       if (memberSnap.exists) return 'already_member';
+      if (current?.closing) return 'league_full';
       if (ids.length >= FRIEND_MAX_LEAGUES) return 'too_many_leagues';
       if ((Number(current?.memberCount) || 0) >= FRIEND_MAX_MEMBERS) return 'league_full';
       const league = current || {
@@ -3724,6 +3632,13 @@ app.post('/friends/sync', requireAuth, rateLimit('/friends/sync'), async (req, r
       leagues.push(await friendLeagueView(leagueId, league, week.week, uid));
     }
     if (alive.length !== ids.length) await saveFriendIndexIds(uid, alive);
+    try {
+      await reconcilePriorWeek(db, uid, body, week, today, pro, moderation,
+        (previous) => alive.map((leagueId) => db.collection(FRIEND_LEAGUE).doc(leagueId)
+          .collection('weeks').doc(previous.week).collection('entries').doc(uid)));
+    } catch (e) {
+      console.error('[friends] prior week refresh failed:', e && e.message);
+    }
 
     res.json({
       ok: true,
@@ -3876,35 +3791,13 @@ app.post('/friends/leave', requireAuth, rateLimit('/friends/leave'), async (req,
     if (!ids.includes(leagueId)) {
       return res.status(404).json({ error: 'not_a_member' });
     }
-    const league = await firestore.get(FRIEND_LEAGUE + '/' + leagueId);
-
-    await firestore.del(FRIEND_LEAGUE + '/' + leagueId + '/members/' + uid);
+    const db = firestore.getDb();
+    await db.collection(FRIEND_LEAGUE).doc(leagueId).collection('weeks')
+      .doc(lb.isoWeek().week).collection('entries').doc(uid).delete();
+    await removeFriendMembership(leagueId, uid);
     await saveFriendIndexIds(uid, ids.filter((v) => v !== leagueId));
-
-    const remaining = await friendMembers(leagueId);
-    if (!league || remaining.length === 0) {
-      // The last member leaving takes the league and its code with them.
-      await removeFriendLeague(leagueId, league && league.code);
-      return res.json({ ok: true, deleted: true });
-    }
-
-    // An owner who leaves hands the league to its longest-standing member
-    // rather than stranding a group with nobody able to administer it.
-    if (league.ownerUid === uid) {
-      const next = remaining
-        .slice()
-        .sort((a, b) => joinedMs(a.joinedAt) - joinedMs(b.joinedAt))[0];
-      await firestore.set(
-        FRIEND_LEAGUE + '/' + leagueId,
-        { ownerUid: next.id },
-        { merge: true }
-      );
-    }
-    await firestore.set(
-      FRIEND_LEAGUE + '/' + leagueId,
-      { memberCount: remaining.length },
-      { merge: true }
-    );
+    const remainingLeague = await firestore.get(FRIEND_LEAGUE + '/' + leagueId);
+    if (!remainingLeague) return res.json({ ok: true, deleted: true });
     res.json({ ok: true, deleted: false });
   } catch (e) {
     return sendFailure(req, res, e);
@@ -3972,7 +3865,13 @@ async function leaderboardGc(req, res) {
       }
       deleted.push(weekId);
     }
-    res.json({ ok: true, deleted, cutoff });
+    let friends = null;
+    try {
+      friends = await maintainFriendLeagues(db, lb, cutoff, LEADERBOARD_GC_BATCH / 2);
+    } catch (e) {
+      console.error('[friends] maintenance failed:', e && e.message);
+    }
+    res.json({ ok: true, deleted, cutoff, friends });
   } catch (e) {
     return sendFailure(req, res, e);
   }
@@ -4014,9 +3913,8 @@ app.get('/me/entitlements', requireAuth, async (req, res) => {
 });
 
 // --- Subscription verification (Firestore first, Postgres fallback) ------
-// Grants or reports the one-time 30-day free plan. Called by the app at
-// startup and after login — that is also what hands existing users their
-// trial after an app update.
+// Compatibility status for older clients. New free trials are disabled; this
+// endpoint always reports inactive unless the signed-in account is admin.
 app.get('/trial/status', requireAuth, async (req, res) => {
   try {
     // FREE TRIALS ARE REMOVED — for existing and new users alike. The endpoint
@@ -4287,15 +4185,13 @@ app.post('/account/delete', requireAuth, async (req, res) => {
           db.collectionGroup('entries').where('uid', '==', fUid)
         );
       } catch (e) {
-        console.error(
-          '[account/delete] leaderboard entries not cleared:',
-          e && e.message ? e.message : e
-        );
+        note('leaderboard entries not cleared', e);
       }
       // Private-league membership: the league index, the member document
       // (display name) and this week's rows. The collection-group delete above
       // clears every `entries` row, but a `members` document is keyed by uid
       // and carries the name, so it is not covered by that query.
+      let friendCleanupOk = true;
       try {
         const indexDoc = await db.collection(FRIEND_INDEX).doc(fUid).get();
         const leagueIds =
@@ -4307,12 +4203,15 @@ app.post('/account/delete', requireAuth, async (req, res) => {
               ].slice(0, 20)
             : [];
         for (const leagueId of leagueIds) {
-          const ok = await firestore.del(
-            FRIEND_LEAGUE + '/' + leagueId + '/members/' + fUid
-          );
-          if (!ok) note('friend league membership ' + leagueId + ' not deleted');
+          try {
+            await removeFriendMembership(leagueId, fUid);
+          } catch (e) {
+            friendCleanupOk = false;
+            note('friend league membership ' + leagueId, e);
+          }
         }
       } catch (e) {
+        friendCleanupOk = false;
         note('friend league memberships', e);
       }
       // Two-way sync adds a tombstone tree for deleted meals and year-sized
@@ -4360,6 +4259,7 @@ app.post('/account/delete', requireAuth, async (req, res) => {
         'userIndex',
         'users',
       ]) {
+        if (col === 'friendIndex' && !friendCleanupOk) continue;
         const docId = col === 'userIndex' ? identifier : fUid;
         const ok = await firestore.del(col + '/' + docId);
         if (!ok) note(col + '/' + docId + ' not deleted');
@@ -4392,13 +4292,16 @@ app.post('/account/delete', requireAuth, async (req, res) => {
     //    (Firebase requires a recent login) the app used to sign out anyway,
     //    leaving a usable Firebase account behind a screen that said the
     //    account was gone. The Admin SDK needs no fresh login.
-    if (fUid) {
+    // Keep the identity usable for a retry until every cleanup step succeeds.
+    // Deleting it first would make the remaining personal data unreachable.
+    if (fUid && failures.length === 0) {
       const admin = firestore.getAdmin ? firestore.getAdmin() : null;
       if (!admin) {
         // Unreachable for a real request: requireAuth verifies tokens WITH the
         // Admin SDK, so no authenticated call arrives without it. Logged so a
         // misconfigured deployment is visible instead of silent.
         console.error('[account/delete] auth not deleted: Firebase Admin unavailable');
+        failures.push('auth account not deleted');
       } else {
         try {
           await admin.auth().deleteUser(fUid);
@@ -4437,138 +4340,14 @@ app.post('/account/delete', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/chat', requireAuth, rateLimit('/chat'), async (req, res) => {
-  let reservation;
-  try {
-    const { message, history, context } = req.body || {};
-    if (!message || typeof message !== 'string' || !message.trim()) {
-      return res.status(400).json({ error: 'message required' });
-    }
-
-    // Guru is a PRO feature. Every chat turn is billed to us through Gemini,
-    // so it is gated on the same paid or owner entitlements the scans use. The app mirrors this
-    // by only opening the assistant for Pro users, but the check lives here
-    // because the client is not the authority.
-    const ent = await entitlementsFor(identityOf(req));
-    if (!ent.subscribed) {
-      return res.status(403).json({
-        error: 'pro_required',
-        message: 'Guru is a Pro feature. Upgrade to keep chatting.',
-      });
-    }
-
-    reservation = await reserveFeature(req, res, 'chat', CHAT_DAILY_LIMIT);
-    if (!reservation) return;
-
-    const userMsg = message.trim().slice(0, 2000);
-    const turns = (Array.isArray(history) ? history : [])
-      .slice(-10)
-      .filter((t) => t && (t.role === 'user' || t.role === 'model') && typeof t.text === 'string')
-      .map((t) => ({ role: t.role, parts: [{ text: String(t.text).slice(0, 2000) }] }));
-    turns.push({ role: 'user', parts: [{ text: userMsg }] });
-
-    const resp = await geminiGenerate({
-      systemInstruction: { parts: [{ text: CHAT_SYSTEM_PROMPT + guruContextBlock(context) }] },
-      contents: turns,
-    }, 'chat');
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-    if (!text) throw new Error('Empty response from AI');
-    res.json({ reply: text.slice(0, 2000) });
-  } catch (e) {
-    if (reservation) await refundDailyAi({ firestore, reservation });
-    return sendFailure(req, res, e);
-  }
+require('./chat_routes').registerChatRoutes(app, {
+  requireAuth, rateLimit, identityOf, entitlementsFor, reserveFeature,
+  CHAT_DAILY_LIMIT, CHAT_SYSTEM_PROMPT, guruContextBlock, geminiGenerate,
+  refundDailyAi, firestore, sendFailure,
 });
-
-app.get('/subscription/status', requireAuth, async (req, res) => {
-  try {
-    // Identity from the token; query params are ignored.
-    const id = identityOf(req);
-    const phone = id.phone || id.identifier;
-    const email = id.email;
-    if (!phone && !email) return res.status(400).json({ error: 'Identity required' });
-    // resolveUid() looks the account up in userIndex by its primary identifier.
-    const identifier = id.identifier || email || phone;
-
-    // The owner is always subscribed (custom claim, never an email match).
-    if (isAdminUser(id)) return res.json({ subscribed: true });
-    const play = await playBilling.status(id.uid);
-    if (play?.active) return res.json({ subscribed: true, pro_until: play.until });
-
-    // Firestore is the source of truth (Phase 3) — check users/{uid} first.
-    // introUsed rides along so the FREE answer can say whether the ₹1 intro
-    // month is still available (the paywall and upsell teasers only promise
-    // ₹1 when the server says it is real for this account).
-    let introUsed = false;
-    const fUid = await firestore.resolveUid(identifier);
-    if (fUid && firestore.isEnabled()) {
-      try {
-        const doc = await firestore.getDb().collection('users').doc(fUid).get();
-        if (doc.exists && doc.data().subscribed === true) {
-          // pro_until rides along so the app can show the end date.
-          return res.json({
-            subscribed: true,
-            ...(doc.data().pro_until ? { pro_until: doc.data().pro_until } : {}),
-          });
-        }
-        if (doc.exists && proUntilActive(doc.data().play_pro_until_at)) {
-          return res.json({ subscribed: true, pro_until: new Date(doc.data().play_pro_until_at.toDate?.() || doc.data().play_pro_until_at).toISOString() });
-        }
-        if (doc.exists) introUsed = doc.data().intro_used === true;
-        // Legacy payers predate the flag: their payment record is the proof.
-        const paid = await firestore
-          .getDb()
-          .collection('payments')
-          .where('identifier', '==', identifier)
-          .get();
-        if (paid && !paid.empty) introUsed = true;
-        // A referral's 30-day window counts as Pro until pro_until passes.
-        if (doc.exists && proUntilActive(doc.data().pro_until)) {
-          const proUntil = doc.data().pro_until;
-          if (!doc.data().pro_until_at) {
-            await firestore.set('users/' + fUid, {
-              pro_until_at: new Date(proUntil),
-            }, { merge: true });
-          }
-          return res.json({ subscribed: true, pro_until: proUntil });
-        }
-        // The old 30-day free trial no longer applies to anyone — a stored
-        // trial_started_at on an old doc is ignored here, exactly like in
-        // entitlementsFor(). Only a paid/referral/admin account is Pro.
-      } catch (_) {}
-    }
-
-    // Postgres fallback (legacy / when Firestore has no user doc).
-    let user = null;
-    if (phone) {
-      const r = await dbq('SELECT subscribed, pro_until, intro_used FROM users WHERE phone = $1 LIMIT 1', [phone]);
-      user = r.rows[0] || null;
-    }
-    if (!user && email) {
-      const r = await dbq('SELECT subscribed, pro_until, intro_used FROM users WHERE email = $1 LIMIT 1', [email]);
-      user = r.rows[0] || null;
-    }
-    if (user?.subscribed) {
-      return res.json({
-        subscribed: true,
-        ...(user.pro_until ? { pro_until: user.pro_until } : {}),
-      });
-    }
-    if (user && user.intro_used) introUsed = true;
-    if (user && identifier) {
-      const paid = await dbq(
-        "SELECT id FROM payments WHERE phone = $1 AND status = 'approved' LIMIT 1",
-        [identifier]
-      );
-      if (paid.rows[0]) introUsed = true;
-    }
-    if (proUntilActive(user && user.pro_until)) return res.json({ subscribed: true, pro_until: user.pro_until });
-    res.json({ subscribed: false, intro_eligible: !introUsed });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
+require('./subscription_status').registerSubscriptionStatus(app, {
+  requireAuth, identityOf, isAdminUser, playBilling, firestore,
+  proUntilActive, dbq, sendFailure,
 });
 
 // Vercel (serverless) imports this module as the request handler; local /
