@@ -28,7 +28,7 @@ function init() {
   if (initAttempted) return enabled;
   initAttempted = true;
   try {
-    // firebase-admin v14 exposes services through its modular entry points.
+    // Use the modular Admin SDK entry points for all Firebase services.
     // Keep the small facade used by the legacy callers below.
     const { initializeApp, getApps, getApp, cert, applicationDefault } = require('firebase-admin/app');
     const { getAuth } = require('firebase-admin/auth');
