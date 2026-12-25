@@ -28,16 +28,18 @@ function init() {
   if (initAttempted) return enabled;
   initAttempted = true;
   try {
-    admin = require('firebase-admin');
+    // firebase-admin v14 exposes services through its modular entry points.
+    // Keep the small facade used by the legacy callers below.
+    const { initializeApp, getApps, getApp, cert, applicationDefault } = require('firebase-admin/app');
+    const { getAuth } = require('firebase-admin/auth');
+    const { getFirestore } = require('firebase-admin/firestore');
+    const { getMessaging } = require('firebase-admin/messaging');
     const json = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    let credential;
     if (json && json.trim().length > 0) {
-      admin.initializeApp({
-        credential: admin.credential.cert(JSON.parse(json)),
-      });
+      credential = cert(JSON.parse(json));
     } else if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-      admin.initializeApp({
-        credential: admin.credential.applicationDefault(),
-      });
+      credential = applicationDefault();
     } else {
       console.log(
         'Firestore dual-write DISABLED: set FIREBASE_SERVICE_ACCOUNT_JSON ' +
@@ -45,7 +47,9 @@ function init() {
       );
       return false;
     }
-    db = admin.firestore();
+    const app = getApps().length ? getApp() : initializeApp({ credential });
+    db = getFirestore(app);
+    admin = { auth: () => getAuth(app), messaging: () => getMessaging(app) };
     enabled = true;
     console.log('Firestore dual-write ENABLED');
   } catch (e) {
