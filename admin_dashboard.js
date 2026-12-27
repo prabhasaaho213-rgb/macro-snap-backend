@@ -3,6 +3,7 @@
 const alerts = require('./admin_alerts');
 const lb = require('./leaderboard');
 const { playInstallTotalsQuick } = require('./play_install_reports');
+const { readUsage } = require('./gemini_usage_dashboard');
 const androidAppId = '1:562037381:android:1b2ad3ac42dc3c3a145fec';
 
 const activeDays = 30;
@@ -196,7 +197,7 @@ async function recordPlayActivity(firestore, path, now) {
 }
 
 function registerAdminDashboard(app, {
-  requireAuth, identityOf, firestore, proUntilActive, sendFailure,
+  requireAuth, identityOf, firestore, proUntilActive, sendFailure, geminiUsageConfig,
   dashboardEmail = alerts.dashboardEmail(),
 }) {
   async function requireDashboardAccess(req, res, next) {
@@ -221,6 +222,15 @@ function registerAdminDashboard(app, {
 
   app.get('/admin/dashboard/access', requireAuth, requireDashboardAccess, (_req, res) =>
     res.json({ allowed: true }));
+
+  app.get('/admin/gemini-usage', requireAuth, requireDashboardAccess, async (req, res) => {
+    if (!geminiUsageConfig) return res.status(503).json({ error: 'usage_unavailable' });
+    try {
+      return res.json(await readUsage(firestore, geminiUsageConfig));
+    } catch (_) {
+      return res.status(503).json({ error: 'usage_unavailable' });
+    }
+  });
 
   app.post('/admin/dashboard/notification-token', requireAuth, requireDashboardAccess, async (req, res) => {
     const token = req.body?.token;

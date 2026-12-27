@@ -136,3 +136,30 @@ the recheck slot. Older results without a receipt need a new scan.
 Configure Firestore TTL on the `expiresAt` field of the
 `scanCorrectionReceipts` collection group to remove expired receipt documents.
 Clients have no access to this collection under the supplied rules.
+
+## Admin Gemini usage
+
+The admin dashboard reads `GET /admin/gemini-usage` using the same verified
+owner authorization as the other admin tools. The backend records daily
+aggregate counts in `geminiUsageDaily`. No prompts, images, user IDs or API
+keys are stored in these documents. Existing calls are not backfilled.
+Writes are best effort and bounded so a monitoring outage cannot block a scan.
+Daily counters are spread across eight shards per model to reduce write
+contention. Check `gemini_usage_tracking_unconfirmed` in server logs if
+dashboard totals look low. A failed or timed-out write can leave gaps.
+The dashboard shows UTC-day and trailing seven-day totals, operation counts,
+429 responses and estimated cost. Estimates can differ from Google billing.
+
+Set `GEMINI_DAILY_REQUEST_ALERT` and `GEMINI_DAILY_USD_ALERT` to customize
+dashboard warnings. Defaults are 1,000 requests and USD 1 per UTC day.
+Warnings appear at 80% and become critical at 100%. Set either to 0 to
+disable it. These are display thresholds and do not stop requests or reflect
+the project's Google quota. View the actual limits in Google AI Studio.
+
+The default standard-price estimate for `gemini-3.5-flash-lite` is USD
+0.30/M input tokens and 2.50/M output tokens including thinking tokens.
+Set both `GEMINI_INPUT_USD_PER_MILLION` and
+`GEMINI_OUTPUT_USD_PER_MILLION` if using different pricing or a different
+model. Calls without usable token metadata or prices are marked unpriced.
+Deploy this backend and the updated app to see the card. Alerts are shown
+inside the dashboard and do not send push notifications.

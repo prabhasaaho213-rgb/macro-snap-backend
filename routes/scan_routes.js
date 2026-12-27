@@ -123,7 +123,7 @@ function registerScanRoutes(app, {
         const base64 = jpegBuffer.toString('base64');
         const modelCorrection = correction ? { ...correction } : null;
         if (modelCorrection) delete modelCorrection.receipt;
-        const resp = await geminiGenerate(scanRequest(base64, modelCorrection), 'scan');
+        const resp = await geminiGenerate(scanRequest(base64, modelCorrection), correction ? 'recheck' : 'scan');
 
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);

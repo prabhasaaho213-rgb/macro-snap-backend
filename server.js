@@ -1,4 +1,5 @@
 const { usageSummary, reserveDailyAi, refundDailyAi } = require('./ai_usage');
+const { usageConfig, usageEvent, recordUsage } = require('./gemini_usage_dashboard');
 require('dotenv').config();
 const express = require('express');
 const helmet = require('helmet');
@@ -165,9 +166,38 @@ const GEMINI_API_VERSION = process.env.GEMINI_API_VERSION || 'v1';
 // paid an allowance for a photo that was never analysed. 25 s leaves room for
 // a large image plus the model's thinking, and short of Vercel's 60 s cap.
 const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS) || 25000;
+const geminiUsageConfig = usageConfig(GEMINI_MODEL);
+let lastUsageWarningAt = 0;
+
+function warnUsageUnavailable() {
+  const now = Date.now();
+  if (now - lastUsageWarningAt < 60000) return;
+  lastUsageWarningAt = now;
+  console.warn(JSON.stringify({ event: 'gemini_usage_tracking_unconfirmed' }));
+}
+
+// Metrics are best effort and must never hold up a user request indefinitely.
+async function trackGeminiUsage(operation, status, metadata) {
+  let timer;
+  try {
+    const recorded = await Promise.race([
+      recordUsage(firestore, geminiUsageConfig,
+        usageEvent(geminiUsageConfig, operation, status, metadata)),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 750); }),
+    ]);
+    if (recorded !== true) warnUsageUnavailable();
+  } catch (_) {
+    // A metrics outage must not interrupt Gemini.
+    warnUsageUnavailable();
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function geminiGenerate(body, operation = 'other') {
-  const response = await fetch(
+  let response;
+  try {
+    response = await fetch(
     `https://generativelanguage.googleapis.com/${GEMINI_API_VERSION}/models/${GEMINI_MODEL}:generateContent`,
     {
       method: 'POST',
@@ -180,16 +210,23 @@ async function geminiGenerate(body, operation = 'other') {
       body: typeof body === 'string' ? body : JSON.stringify(body),
       signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
     }
-  );
+    );
+  } catch (error) {
+    await trackGeminiUsage(operation, 0, null);
+    throw error;
+  }
+  let metadata = null;
   if (response.ok && typeof response.clone === 'function') {
     try {
       const payload = await response.clone().json();
-      const summary = usageSummary(payload.usageMetadata, operation);
+      metadata = payload.usageMetadata;
+      const summary = usageSummary(metadata, operation);
       if (summary) console.info(JSON.stringify(summary));
     } catch (_) {
       // Metrics must never prevent a valid response from reaching the user.
     }
   }
+  await trackGeminiUsage(operation, response.status, metadata);
   return response;
 }
 
@@ -1311,7 +1348,8 @@ function trustedIdentifier(id) {
   return null;
 }
 
-registerAdminDashboard(app, { requireAuth, identityOf, firestore, proUntilActive, sendFailure });
+registerAdminDashboard(app, { requireAuth, identityOf, firestore, proUntilActive, sendFailure,
+  geminiUsageConfig });
 
 
 
