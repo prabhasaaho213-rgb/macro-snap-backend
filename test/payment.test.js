@@ -398,14 +398,38 @@ test('webhook: resolves the user via the Firestore subscriptions mapping when no
   assert.equal(lastFsSet((s) => s.path === 'webhookLog/evt_sub_map').data.outcome, 'activated');
 });
 
-test('webhook: unresolvable subscription is logged, silently never activates', async () => {
+test('webhook: unresolvable subscription is retried without marking it seen', async () => {
   const body = chargedEvent('sub_ghost', {});
   const res = makeRes();
   await webhook(makeReq(body, { sig: sign(body) }), res);
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.received, true);
-  assert.equal(lastFsSet((s) => s.path === 'webhookLog/evt_sub_ghost').data.outcome, 'unresolved');
+  assert.equal(res.statusCode, 503);
+  assert.equal(lastFsSet((s) => s.path === 'webhookLog/evt_sub_ghost'), undefined);
   assert.ok(!fsSets.some((s) => s.path.startsWith('users/')), 'must not activate anyone');
+});
+
+test('webhook: current identifier and uid mapping activates without legacy notes', async () => {
+  fsDocs.subscriptions = { sub_newmap: { identifier: 'new@example.com', uid: 'uid_new' } };
+  const body = chargedEvent('sub_newmap', {});
+  const res = makeRes();
+  await webhook(makeReq(body, { sig: sign(body) }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(lastFsSet((s) => s.path === 'users/uid_new').data.subscribed, true);
+});
+
+test('webhook: failed entitlement write is not acknowledged or marked seen', async () => {
+  uidMap['retry@example.com'] = 'uid_retry';
+  const originalSet = firestoreStub.set;
+  firestoreStub.set = async (path, ...args) => path === 'users/uid_retry'
+    ? false : originalSet(path, ...args);
+  try {
+    const body = chargedEvent('sub_retry', { phone: 'retry@example.com' });
+    const res = makeRes();
+    await webhook(makeReq(body, { sig: sign(body) }), res);
+    assert.ok(res.statusCode >= 500);
+    assert.equal(lastFsSet((s) => s.path === 'webhookLog/evt_sub_retry' && s.data.seenAt), undefined);
+  } finally {
+    firestoreStub.set = originalSet;
+  }
 });
 
 test('webhook: subscription.cancelled deactivates the user', async () => {
@@ -787,10 +811,18 @@ test('subscription/status: pro_until rides along so the app can show the end dat
 // ── user/profile (nickname restore) ─────────────────────────────────────
 test('user/profile: reads the nickname from Firestore userIndex', async () => {
   uidMap['a@b.com'] = 'uid_a';
-  fsDocs.userIndex = { 'a@b.com': { name: 'Alice' } };
+  fsDocs.userIndex = { 'a@b.com': { uid: 'uid_a', name: 'Alice' } };
   const res = makeRes();
   await userProfile(makeReq({}, { query: { email: 'a@b.com' } }), res);
   assert.deepEqual(res.body, { name: 'Alice' });
+});
+
+test('user/profile: does not restore an index belonging to a deleted account', async () => {
+  uidMap['a@b.com'] = 'uid_new';
+  fsDocs.userIndex = { 'a@b.com': { uid: 'uid_old', name: 'Old name' } };
+  const res = makeRes();
+  await userProfile(makeReq({}, { query: { email: 'a@b.com' } }), res);
+  assert.deepEqual(res.body, { name: null });
 });
 
 test('user/profile: no record anywhere → null, never an error', async () => {

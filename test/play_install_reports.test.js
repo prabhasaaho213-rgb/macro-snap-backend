@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { playInstallTotals, preferPlayReport, readStorageReports, reportRows, summarizeReports } = require('../play_install_reports');
+const { playInstallTotals, withPlayReportDeadline, preferPlayReport, readStorageReports, reportRows, summarizeReports } = require('../play_install_reports');
 
 const now = Date.parse('2026-11-30T17:00:00Z');
 const header = '"Date","Package name","Daily User Installs","Total User Installs","Daily Device Installs"';
@@ -117,4 +117,13 @@ test('a newer live report replaces the snapshot and unavailable reads preserve i
   assert.deepEqual(preferPlayReport({ asOf: snapshot.asOf, totals: { '1m': 40 } }, snapshot), {
     asOf: snapshot.asOf, totals: { '1m': 40, lifetime: 74 },
   });
+});
+
+
+test('slow or failed Play reports cannot block the dashboard', async () => {
+  const fallback = { asOf: '2026-11-01', totals: { lifetime: 75 } };
+  assert.deepEqual(await withPlayReportDeadline(new Promise(() => {}), fallback, 5), fallback);
+  assert.deepEqual(await withPlayReportDeadline(Promise.reject(new Error('offline')), fallback, 50), fallback);
+  const fresh = { asOf: '2026-11-02', totals: { lifetime: 76 } };
+  assert.deepEqual(await withPlayReportDeadline(Promise.resolve(fresh), fallback, 50), fresh);
 });

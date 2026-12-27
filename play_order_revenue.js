@@ -35,19 +35,32 @@ function orderRecord(order, { id, token, uid, products, test = false }) {
   };
 }
 
-async function syncPlayOrder(db, request, { purchase, token, uid, products, refresh = false, dryRun = false }) {
+// Play appends ..N to renewal order IDs. Only a verified, paid initial order
+// should produce a new-subscription alert.
+function isInitialPaidOrder(record) {
+  return record?.source === 'google_play' && record.state === 'PROCESSED' &&
+    validOrderId(record.orderId) && !/\.\.\d+$/.test(record.orderId) && record.amountMinor > 0;
+}
+
+async function syncPlayOrder(db, request, { purchase, token, uid, products, refresh = false, dryRun = false, onOrder }) {
   if (purchase.testPurchase != null) return false;
   const ids = [...new Set((purchase.lineItems || []).filter((line) => products.has(line.productId))
     .map((line) => line.latestSuccessfulOrderId).filter(validOrderId))];
   for (const id of ids) {
     const ref = db.collection('playOrderRevenue').doc(orderKey(id));
     const existing = await ref.get();
-    if (existing.exists && !refresh) continue;
+    if (existing.exists && !refresh) {
+      if (onOrder && !dryRun) await onOrder(existing.data());
+      continue;
+    }
     const order = await request('orders/' + encodeURIComponent(id));
     const record = orderRecord(order, { id, token, uid, products });
-    if (record && !dryRun) await ref.set(record);
+    if (record && !dryRun) {
+      await ref.set(record);
+      if (onOrder) await onOrder(record);
+    }
   }
   return ids.length > 0;
 }
 
-module.exports = { moneyMinor, orderRecord, syncPlayOrder, orderKey, validOrderId };
+module.exports = { moneyMinor, orderRecord, syncPlayOrder, orderKey, validOrderId, isInitialPaidOrder };

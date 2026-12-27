@@ -104,6 +104,17 @@ normalization before reaching the app.
   to boot without it) and must never change: it keys the HMAC that stops a
   deleted account from claiming the intro offer again.
 
+## Legacy referrals and entitlements
+
+New referral rewards are discontinued. `/referral/apply` returns HTTP 410 and
+cannot grant Pro. The rate-limit entry remains to protect that compatibility
+endpoint. The code-generation and lookup endpoints and `referral_code` storage
+remain for older app versions. They do not award subscriptions.
+
+Keep `pro_until` and its expiry checks. Existing time-limited grants and paid
+access may still use it, and removing it could revoke valid access. Retire
+legacy fields only after checking deployed data and older-client usage.
+
 ## Deploy
 
 ```bash
@@ -113,3 +124,15 @@ curl https://macro-snap-backend.vercel.app/health
 
 `vercel.json` holds the cron schedule. `CRON_SECRET` and the rest of the
 production values live in the Vercel project's environment, never in the repo.
+# Free photo rechecks
+
+`POST /analyze` charges the original scan and returns a short-lived
+`scan_receipt` for a result. `POST /analyze/recheck` accepts that
+receipt with the same photo and does not consume the daily scan allowance.
+Receipts are bound to the signed-in user and photo, expire after one hour,
+and permit three successful rechecks. Failed or low-confidence responses return
+the recheck slot. Older results without a receipt need a new scan.
+
+Configure Firestore TTL on the `expiresAt` field of the
+`scanCorrectionReceipts` collection group to remove expired receipt documents.
+Clients have no access to this collection under the supplied rules.

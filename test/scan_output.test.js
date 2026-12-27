@@ -96,6 +96,21 @@ test('rechecks carry bounded names and require matching dishes in order', () => 
   assert.equal(parseScanCorrection(null, 12), null);
 });
 
+test('targeted recheck returns only the corrected item with the user spelling', () => {
+  const correction = parseScanCorrection({
+    index: 1, name: 'Soya chunks', dishes: ['Rice', 'Gravy coated meat'], targetOnly: true,
+  }, 12);
+  const request = scanRequest('image-data', correction);
+  assert.match(request.contents[0].parts[0].text, /exactly ONE dish/);
+  const scan = { dishes: [{ name: 'Soy chunks', calories_per_100g: 120 }] };
+  verifyScanCorrection(scan, correction);
+  assert.equal(scan.dishes[0].name, 'Soya chunks');
+  assert.equal(scan.dishes[0].calories_per_100g, 120);
+  assert.throws(() => verifyScanCorrection({ dishes: [] }, correction), /could not verify/);
+  assert.throws(() => verifyScanCorrection({ dishes: [{ name: 'Unknown' }] }, correction), /could not verify/);
+  assert.throws(() => verifyScanCorrection({ dishes: [{ name: 'Rice' }, { name: 'Soy' }] }, correction), /could not verify/);
+});
+
 test('scan asks Gemini for structured image results with the app nutrition fields', () => {
   const request = scanRequest('image-data');
   const { responseMimeType, responseSchema } = request.generationConfig;

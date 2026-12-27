@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { moneyMinor, orderRecord, syncPlayOrder, orderKey } = require('../play_order_revenue');
+const { moneyMinor, orderRecord, syncPlayOrder, orderKey, isInitialPaidOrder } = require('../play_order_revenue');
 
 const id = 'GPA.1234-5678-9012-34567..1';
 const token = 'purchase-token';
@@ -27,6 +27,14 @@ test('only verified subscription orders are recorded', () => {
   assert.equal(orderRecord({ ...order, lineItems: [{ productId: 'unknown', subscriptionDetails: {} }] }, options), null);
 });
 
+test('only a paid initial Play order triggers a new subscription alert', () => {
+  const record = orderRecord(order, { id, token, uid: 'user', products });
+  assert.equal(isInitialPaidOrder(record), false); // renewal
+  assert.equal(isInitialPaidOrder({ ...record, orderId: 'GPA.1234-5678-9012-34567' }), true);
+  assert.equal(isInitialPaidOrder({ ...record, orderId: 'GPA.1234-5678-9012-34567', state: 'REFUNDED' }), false);
+  assert.equal(isInitialPaidOrder(null), false);
+});
+
 test('renewal orders are idempotent and refresh on notifications', async () => {
   const records = new Map();
   const db = { collection: () => ({ doc: (key) => ({
@@ -43,4 +51,17 @@ test('renewal orders are idempotent and refresh on notifications', async () => {
   assert.equal(records.get(orderKey(id)).uid, 'user');
   await syncPlayOrder(db, () => assert.fail('test purchase must not be recorded'),
     { ...args, purchase: { ...purchase, testPurchase: {} } });
+});
+
+test('a stored order is offered again for alert retry without refetching', async () => {
+  const record = orderRecord(order, { id, token, uid: 'user', products });
+  const db = { collection: () => ({ doc: () => ({
+    get: async () => ({ exists: true, data: () => record }),
+  }) }) };
+  let callbacks = 0;
+  await syncPlayOrder(db, () => assert.fail('already stored'), {
+    purchase, token, uid: 'user', products,
+    onOrder: async (value) => { assert.equal(value, record); callbacks++; },
+  });
+  assert.equal(callbacks, 1);
 });

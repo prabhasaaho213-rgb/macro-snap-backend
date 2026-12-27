@@ -224,4 +224,24 @@ async function playInstallTotals(now = Date.now()) {
   return pending;
 }
 
-module.exports = { playInstallTotals, preferPlayReport, readStorageReports, reportRows, summarizeReports };
+// Play reports are optional for the dashboard. A slow Storage download must
+// not hold up revenue and subscriber metrics. The underlying request continues
+// to populate the normal cache when it finishes.
+async function withPlayReportDeadline(report, fallback, budgetMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      report.catch(() => fallback),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), budgetMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function playInstallTotalsQuick(now = Date.now()) {
+  const fallback = preferPlayReport(cached?.value ?? empty, readReportSnapshot(process.env.GOOGLE_PLAY_INSTALL_REPORT_SNAPSHOT));
+  return withPlayReportDeadline(playInstallTotals(now), fallback, 2000);
+}
+
+module.exports = { playInstallTotals, playInstallTotalsQuick, withPlayReportDeadline, preferPlayReport, readStorageReports, reportRows, summarizeReports };

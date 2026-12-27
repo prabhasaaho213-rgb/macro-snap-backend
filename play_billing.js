@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const { GoogleAuth, OAuth2Client } = require('google-auth-library');
-const { syncPlayOrder, orderRecord, orderKey, validOrderId } = require('./play_order_revenue');
+const { syncPlayOrder, orderRecord, orderKey, validOrderId, isInitialPaidOrder } = require('./play_order_revenue');
+const { sendAdminAlert } = require('./admin_alerts');
 
 const PACKAGE = process.env.PLAY_PACKAGE_NAME || 'com.macrosnap.macro_snap';
 const PRODUCTS = new Set([
@@ -128,7 +129,14 @@ function createPlayBilling(firestore, request = publisher) {
         encodeURIComponent(token) + ':acknowledge', 'POST', {});
     }
     try {
-      await syncPlayOrder(db, request, { purchase, token, uid, products: PRODUCTS, refresh: notification });
+      await syncPlayOrder(db, request, {
+        purchase, token, uid, products: PRODUCTS, refresh: notification,
+        onOrder: async (record) => {
+          if (isInitialPaidOrder(record)) {
+            await sendAdminAlert(firestore, 'new_subscription', 'play_' + orderKey(record.orderId));
+          }
+        },
+      });
     } catch (err) {
       // A reporting outage must not block the customer's verified entitlement.
       // RTDN retries the report write; a later status refresh can also retry.
@@ -197,6 +205,9 @@ function createPlayBilling(firestore, request = publisher) {
           return { active: value?.active === true && Date.parse(value.until) > Date.now(), until: value?.until || null };
         }
         console.error('Play subscription refresh failed:', err.message);
+        // An expired cached period may have renewed while Play was down.
+        // Report an unknown status so callers retain their last local state.
+        if (!(data.active === true && Date.parse(data.until) > Date.now())) throw err;
       }
     }
     return { active: data.active === true && Date.parse(data.until) > Date.now(), until: data.until };

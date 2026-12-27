@@ -418,16 +418,36 @@ function registerPaymentRoutes(app, {
       } catch (_) {}
       if (!phone && payment?.notes?.phone) phone = payment.notes.phone;
       if (!phone && sub?.notes?.phone) phone = sub.notes.phone;
-      if (!phone) {
+      let mappedUid = null;
+      if (!phone || firestore.isEnabled()) {
         try {
           const subDoc = await firestore
             .getDb()
             .collection('subscriptions')
             .doc(subscriptionId)
             .get();
-          if (subDoc.exists) phone = (subDoc.data() || {}).phone || null;
+          if (subDoc.exists) {
+            const mapping = subDoc.data() || {};
+            phone = mapping.identifier || mapping.phone || phone || null;
+            mappedUid = mapping.uid || null;
+          }
         } catch (_) {}
       }
+      const resolvedUid = mappedUid || (phone && await firestore.resolveUid(phone));
+      // Informational events need no owner. State changes must be retried
+      // until their owner can be resolved and the entitlement is durable.
+      const requiresOwner = alertNewSubscription || eventType.includes('activated') ||
+        eventType.includes('captured') || eventType === 'subscription.charged' ||
+        eventType === 'subscription.completed' || eventType.includes('cancelled') ||
+        eventType.includes('paused') || eventType.includes('halted');
+      if (requiresOwner && (!phone || !resolvedUid)) {
+        return res.status(503).json({ error: 'subscription_owner_unavailable' });
+      }
+      const durableSet = async (path, data, options) => {
+        if (!await firestore.set(path, data, options)) {
+          throw new Error('Webhook persistence unavailable');
+        }
+      };
       // Count actual captured charges, including renewals that do not open
       // Checkout. Both paths use the same payment ID, so retries and replays
       // cannot add a second revenue entry.
@@ -435,8 +455,8 @@ function registerPaymentRoutes(app, {
           payment?.status === 'captured' && payment.currency === 'INR' &&
           /^pay_[A-Za-z0-9_]+$/.test(payment.id || '') &&
           Number.isSafeInteger(payment.amount) && payment.amount > 0) {
-        const fUid = await firestore.resolveUid(phone);
-        await firestore.set('payments/' + payment.id, {
+        const fUid = resolvedUid;
+        await durableSet('payments/' + payment.id, {
           uid: fUid || null,
           identifier: phone,
           transactionRef: payment.id,
@@ -494,9 +514,7 @@ function registerPaymentRoutes(app, {
       }
 
       let outcome;
-      if (!phone) {
-        outcome = 'unresolved';
-      } else if (turnOn) {
+      if (turnOn) {
         await dbq(
           'INSERT INTO users (phone, subscribed, intro_used) VALUES ($1, true, true) ON CONFLICT (phone) DO UPDATE SET subscribed = true, intro_used = true, subscription_id = $2',
           [phone, subscriptionId]
@@ -506,14 +524,14 @@ function registerPaymentRoutes(app, {
         } catch (_) {}
         // Firestore mirror: activate user + subscription doc (best-effort).
         {
-          const fUid = await firestore.resolveUid(phone);
+          const fUid = resolvedUid;
           if (fUid) {
             // intro_used rides along on every charge: after the first one the
             // ₹1 intro is spent, so a later re-subscribe bills ₹49 from day one.
-            await firestore.set('users/' + fUid, { subscribed: true, intro_used: true, subscriptionId: subscriptionId || null }, { merge: true });
+            await durableSet('users/' + fUid, { subscribed: true, intro_used: true, subscriptionId: subscriptionId || null }, { merge: true });
           }
           if (subscriptionId) {
-            await firestore.set('subscriptions/' + subscriptionId, { uid: fUid || null, identifier: phone, status: sub?.status || 'active', lastEventAt: eventAt || Date.now(), updatedAt: new Date() }, { merge: true });
+            await durableSet('subscriptions/' + subscriptionId, { uid: fUid || null, identifier: phone, status: sub?.status || 'active', lastEventAt: eventAt || Date.now(), updatedAt: new Date() }, { merge: true });
           }
         }
         outcome = 'activated';
@@ -542,9 +560,9 @@ function registerPaymentRoutes(app, {
         } catch (_) {}
         // Firestore mirror: deactivate user + subscription doc (best-effort).
         {
-          const fUid = await firestore.resolveUid(phone);
+          const fUid = resolvedUid;
           if (fUid) {
-            await firestore.set(
+            await durableSet(
               'users/' + fUid,
               paidUntil
                 ? { subscribed: false, pro_until: paidUntil, pro_until_at: new Date(paidUntil) }
@@ -553,7 +571,7 @@ function registerPaymentRoutes(app, {
             );
           }
           if (subscriptionId) {
-            await firestore.set('subscriptions/' + subscriptionId, { status: sub?.status || 'cancelled', lastEventAt: eventAt || Date.now(), updatedAt: new Date() }, { merge: true });
+            await durableSet('subscriptions/' + subscriptionId, { status: sub?.status || 'cancelled', lastEventAt: eventAt || Date.now(), updatedAt: new Date() }, { merge: true });
           }
         }
         outcome = 'deactivated';
@@ -562,9 +580,9 @@ function registerPaymentRoutes(app, {
         outcome = 'ignored';
       }
 
-      try {
-        const fUid = phone ? await firestore.resolveUid(phone) : null;
-        await firestore.set('webhookLog/' + logEventId, {
+      {
+        const fUid = resolvedUid;
+        await durableSet('webhookLog/' + logEventId, {
           event: eventType,
           subscriptionId,
           phone: phone || null,
@@ -575,7 +593,7 @@ function registerPaymentRoutes(app, {
           seenAt: new Date(),
           receivedAt: new Date(),
         }, { merge: true });
-      } catch (_) {}
+      }
 
       return await finish({ received: true });
     } catch (e) {

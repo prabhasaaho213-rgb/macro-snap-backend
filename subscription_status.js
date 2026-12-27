@@ -2,7 +2,7 @@
 
 function registerSubscriptionStatus(app, {
   requireAuth, identityOf, isAdminUser, playBilling, firestore,
-  proUntilActive, dbq, sendFailure,
+  proUntilActive, dbq, dbAvailable = false, sendFailure,
 }) {
   app.get('/subscription/status', requireAuth, async (req, res) => {
     try {
@@ -16,7 +16,13 @@ function registerSubscriptionStatus(app, {
 
       // The owner is always subscribed (custom claim, never an email match).
       if (isAdminUser(id)) return res.json({ subscribed: true });
-      const play = await playBilling.status(id.uid);
+      let play;
+      try {
+        play = await playBilling.status(id.uid);
+      } catch (err) {
+        console.error('Play subscription status unavailable:', err.message);
+        return res.status(503).json({ error: 'subscription_status_unavailable' });
+      }
       if (play?.active) return res.json({ subscribed: true, pro_until: play.until });
 
       // Firestore is the source of truth (Phase 3) — check users/{uid} first.
@@ -24,7 +30,13 @@ function registerSubscriptionStatus(app, {
       // month is still available (the paywall and upsell teasers only promise
       // ₹1 when the server says it is real for this account).
       let introUsed = false;
-      const fUid = await firestore.resolveUid(identifier);
+      const fUid = id.uid || await firestore.resolveUid(identifier);
+      if (!firestore.isEnabled() && !dbAvailable) {
+        return res.status(503).json({ error: 'subscription_status_unavailable' });
+      }
+      if (firestore.isEnabled() && !fUid) {
+        return res.status(503).json({ error: 'subscription_status_unavailable' });
+      }
       if (fUid && firestore.isEnabled()) {
         try {
           const doc = await firestore.getDb().collection('users').doc(fUid).get();
@@ -59,17 +71,22 @@ function registerSubscriptionStatus(app, {
           // The old 30-day free trial no longer applies to anyone — a stored
           // trial_started_at on an old doc is ignored here, exactly like in
           // entitlementsFor(). Only a paid/referral/admin account is Pro.
-        } catch (_) {}
+        } catch (err) {
+          console.error('Subscription lookup failed:', err.message);
+          return res.status(503).json({ error: 'subscription_status_unavailable' });
+        }
       }
 
       // Postgres fallback (legacy / when Firestore has no user doc).
       let user = null;
       if (phone) {
         const r = await dbq('SELECT subscribed, pro_until, intro_used FROM users WHERE phone = $1 LIMIT 1', [phone]);
+        if (r._failed) return res.status(503).json({ error: 'subscription_status_unavailable' });
         user = r.rows[0] || null;
       }
       if (!user && email) {
         const r = await dbq('SELECT subscribed, pro_until, intro_used FROM users WHERE email = $1 LIMIT 1', [email]);
+        if (r._failed) return res.status(503).json({ error: 'subscription_status_unavailable' });
         user = r.rows[0] || null;
       }
       if (user?.subscribed) {

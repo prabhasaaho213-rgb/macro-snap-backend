@@ -69,22 +69,14 @@ function isEnabled() {
 // resolve via getUserByPhoneNumber, email addresses via getUserByEmail.
 // Unknown identifiers (guests, pre-auth users) resolve to null and are
 // simply not mirrored - matching the app's guest-skip behaviour.
-const uidCache = new Map(); // key -> { uid, at }
-const UID_CACHE_TTL_MS = 10 * 60 * 1000; // positive hits: 10 min
-const NEGATIVE_TTL_MS = 60 * 1000; // misses: 1 min
-
 async function resolveUid(identifier) {
   // When dual-write is disabled the admin SDK isn't initialized - return
   // early instead of hitting auth (which would throw) on every request.
   if (!isEnabled()) return null;
   if (!identifier || typeof identifier !== 'string') return null;
   const key = identifier.toLowerCase();
-  const hit = uidCache.get(key);
-  if (hit) {
-    const ttl = hit.uid ? UID_CACHE_TTL_MS : NEGATIVE_TTL_MS;
-    if (Date.now() - hit.at < ttl) return hit.uid;
-    uidCache.delete(key);
-  }
+  // An address can be deleted and registered again on another server
+  // instance. A process-local cache cannot reliably be invalidated there.
   try {
     let user;
     if (key.startsWith('+')) {
@@ -92,7 +84,6 @@ async function resolveUid(identifier) {
     } else {
       user = await admin.auth().getUserByEmail(identifier);
     }
-    uidCache.set(key, { uid: user.uid, at: Date.now() });
     return user.uid;
   } catch (e) {
     if (
@@ -101,7 +92,6 @@ async function resolveUid(identifier) {
         e.code === 'auth/invalid-phone-number' ||
         e.code === 'auth/invalid-email')
     ) {
-      uidCache.set(key, { uid: null, at: Date.now() }); // negative cache
       return null;
     }
     // Redacted: the identifier is a phone number or email address, and server

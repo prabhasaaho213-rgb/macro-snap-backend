@@ -1273,185 +1273,9 @@ function normalizeIngredients(list) {
     }));
 }
 
-app.post('/scan/consume', requireAuth, rateLimit('/scan/consume'), async (req, res) => {
-  try {
-    if (req.body?.kind !== 'barcode') return res.status(400).json({ error: 'Invalid scan type' });
-    const id = identityOf(req);
-    const ent = await entitlementsFor(id);
-    if (!ent.subscribed) return res.status(403).json({ error: 'pro_required' });
-    const reservation = await reserveScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
-    if (reservation.unavailable) return res.status(503).json({ error: 'temporarily_unavailable' });
-    if (!reservation.ok) return res.status(403).json({ error: 'scan_limit_reached', ...ent,
-      scans_used: reservation.used ?? SCAN_LIMIT_DAILY, scans_remaining: 0 });
-    return res.json({ ...ent, scans_used: reservation.used, scans_remaining: SCAN_LIMIT_DAILY - reservation.used });
-  } catch (e) { return sendFailure(req, res, e); }
-});
 
-app.post('/analyze', requireAuth, rateLimit('/analyze'), upload.single('image'), async (req, res) => {
-  try {
-    if (!req.file) return res.status(400).json({ error: 'No image uploaded' });
-    let correction;
-    try {
-      correction = parseScanCorrection(req.body?.item_name_correction, MAX_DISHES);
-    } catch (_) {
-      return res.status(400).json({ error: 'Invalid item correction' });
-    }
 
-    // Identity comes from the VERIFIED TOKEN (auth.js) — the name is not
-    // taken from req.body, so one user can never spend another user's scans
-    // (or dodge their own limit) by sending a different phone/email.
-    const id = identityOf(req);
-    const ent = await entitlementsFor(id);
-    if (!ent.subscribed) return res.status(403).json({ error: 'pro_required' });
-    if (ent.scans_used >= SCAN_LIMIT_DAILY) {
-      return res.status(403).json({ error: 'scan_limit_reached', ...ent });
-    }
-    // Reserve from the same daily allowance used by barcode scans.
-    let reservation = await reserveScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
-    if (reservation.unavailable) return res.status(503).json({ error: 'temporarily_unavailable' });
-    if (!reservation.ok) {
-      return res.status(403).json({ error: 'scan_limit_reached', ...ent,
-        scans_used: reservation.used ?? SCAN_LIMIT_DAILY, scans_remaining: 0 });
-    }
 
-    // From here on the scan is paid for. Any failure below must hand it
-    // back, so a Gemini error never burns a user's allowance.
-    //
-    // AWAITED, deliberately: on a serverless host the function is frozen the
-    // moment the response is sent, and an un-awaited refund is simply lost —
-    // which is exactly the "paid for a photo that failed" bug the refund was
-    // added to prevent. The write is a single transaction, so the wait is
-    // milliseconds.
-    const refundScan = async () => {
-      if (!reservation) return;
-      try {
-        await releaseScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
-      } catch (e) {
-        console.error('Scan refund failed:', e.message);
-      }
-    };
-
-    let json;
-    try {
-      let jpegBuffer;
-      try {
-        jpegBuffer = await prepareImage(req.file.buffer);
-      } catch (_) {
-        await refundScan();
-        return res.status(400).json({ error: 'not_an_image' });
-      }
-      const base64 = jpegBuffer.toString('base64');
-
-      const resp = await geminiGenerate(scanRequest(base64, correction), 'scan');
-
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
-
-      json = parseScanResponse(data);
-      verifyScanCorrection(json, correction);
-    } catch (e) {
-      // The analysis failed AFTER the scan was reserved — hand it back so a
-      // Gemini/parse error never costs the user an allowance.
-      await refundScan();
-      throw e;
-    }
-
-    // The scan was already reserved up front, so there is nothing left to
-    // increment here — these are just the numbers the reservation produced.
-    // Pro/admin never reserved, so they still report the untouched count.
-    let scansUsed = reservation ? reservation.used : ent.scans_used;
-    let scansLimit = SCAN_LIMIT_DAILY;
-
-    // A single dish is the common case; a model that returns a non-array (or
-    // an array of junk) falls back to the flat top-level shape, which older
-    // prompts produced.
-    let dishes = Array.isArray(json.dishes)
-      ? json.dishes.filter((d) => d && typeof d === 'object').slice(0, MAX_DISHES)
-      : [];
-    if (dishes.length === 0) {
-      dishes = [{ ...json, name: json.meal_name || json.name }];
-    }
-
-    // Total edible weight of EVERYTHING visible — the app uses it as the
-    // starting serving, so one egg opens at ~55 g instead of a fixed 100 g.
-    // The model's total wins; without one, the per-dish weights are summed;
-    // 100 g preserves the old behaviour when neither was sent. Clamped so a
-    // wild AI number can't wreck the log.
-    const normalizedDishes = dishes.map((d) => {
-      const ingredients = normalizeIngredients(d.ingredients);
-      return {
-        name: cleanText(d.name, 'Unknown'),
-        portion_description: cleanText(d.portion_description, '', 80),
-        ...macrosFrom(d),
-        suitable_for: cleanSuitableFor(d.suitable_for),
-        // Per-dish weight and component list (see the prompt above). Both are
-        // optional: an older prompt, or a photo where the components cannot be
-        // told apart, sends nothing and the app falls back to the dish itself.
-        // When the dish has no weight of its own but its components do, the
-        // components' sum is the dish — a single "one egg" scan stays one egg.
-        grams: dishGramsFrom(d, ingredients),
-        ingredients,
-      };
-    });
-    const totalGrams = totalGramsFrom(json, normalizedDishes) || 100;
-
-    const normalized = {
-      description: cleanText(json.description, '', 200),
-      confidence: clampRange(json.confidence, 0, 1, 0.7),
-      grams: totalGrams,
-      dishes: normalizedDishes,
-      scans_used: scansUsed,
-      scans_limit: scansLimit,
-      scans_remaining: scansLimit == null ? null : Math.max(0, scansLimit - scansUsed),
-      subscribed: ent.subscribed,
-      scan_day: ent.scan_day,
-      reset_at: ent.reset_at
-    };
-    if (correction) normalized.correction_applied = true;
-
-    // A low-confidence or "Unknown" result is not a real identification. The
-    // app's low-confidence banner tells the user such a scan is NOT counted,
-    // so honour that promise: hand the reservation back and report the
-    // corrected numbers. Without this the server kept the scan while the app
-    // showed it as free, so the user's remaining count drifted below the
-    // server's and a later scan 403'd with no warning.
-    //
-    // The rule mirrors the app EXACTLY (confidence < 0.5, or an "Unknown"
-    // dish) so the two sides never disagree. Pro/admin hold no reservation,
-    // so this is a no-op for them. The /analyze rate limit still bounds how
-    // much Gemini work a stream of unidentified images can trigger.
-    let refunded = false;
-    if (reservation) {
-      const unidentified =
-        normalized.confidence < 0.5 ||
-        normalized.dishes.some((d) => String(d.name || '').toLowerCase() === 'unknown');
-      // Refunds are budgeted per account per day (REFUND_CAP_PER_DAY): the
-      // first few unidentified shots are free, after that they count, which
-      // is what stops one account from feeding us non-food photos forever.
-      const withinBudget = unidentified
-        ? await takeRefundBudget({ uid: id.uid, day: ent.scan_day })
-        : false;
-      if (withinBudget) {
-        await releaseScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
-        const used = Math.max(0, reservation.used - 1);
-        reservation = null;
-        scansUsed = used;
-        normalized.scans_used = used;
-        normalized.scans_remaining = Math.max(0, SCAN_LIMIT_DAILY - used);
-        refunded = true;
-      }
-    }
-
-    // The leaderboard's meal evidence. Recorded for every account (Pro never
-    // reserves, so its scans must be counted here or a paying user could earn
-    // no meal points), and only for a scan that actually identified food.
-    if (!refunded) await recordScan({ uid: id.uid, day: ent.scan_day });
-
-    res.json(normalized);
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
 // Keyword scan used to verify /generate-diet-plan output. Kept broad on
 // purpose: a false positive costs one retry, a false negative serves meat to
@@ -1468,135 +1292,7 @@ const dietCheckText = (plan, wantsVegan) => wantsVegan
     .replace(/\b(?:peanut|almond|cashew|sunflower|soy|vegan)\s+butter\b/gi, 'nut spread')
   : planText(plan);
 
-app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), async (req, res) => {
-  let reservation;
-  try {
-    const { weight, height, age, gender, goal, activity, diet } = req.body || {};
-    // Presence was the only check here, so a Pro client could post "abc" or a
-    // 5 cm height and get a plan for BMI NaN — a paid Gemini call wasted on a
-    // nonsensical answer. Bound the numbers before any arithmetic runs.
-    const num = (v) => (typeof v === 'number' ? v : Number(v));
-    const w = num(weight);
-    const h = num(height);
-    const a = num(age);
-    const validBody =
-      Number.isFinite(w) && w >= 20 && w <= 300 &&
-      Number.isFinite(h) && h >= 80 && h <= 250 &&
-      Number.isFinite(a) && a >= 13 && a <= 120;
-    if (!validBody) {
-      return res.status(400).json({
-        error: 'invalid_body',
-        message: 'Weight, height and age must be within a realistic range.',
-      });
-    }
 
-    // The AI meal plan is a PRO feature, gated exactly like /chat: a plan is a
-    // Gemini call we pay for, so a signed-in free user must not be able to
-    // generate one. The app already shows free users the subscribe screen
-    // instead of the plan builder, but the client is not the authority — this
-    // is what makes that paywall real rather than cosmetic.
-    //
-    // Placed after the input check (matching /chat's order) so a malformed
-    // request is still reported as malformed, and before any work is done.
-    const ent = await entitlementsFor(identityOf(req));
-    if (!ent.subscribed) {
-      return res.status(403).json({
-        error: 'pro_required',
-        message: 'The AI meal plan is a Pro feature. Upgrade to build your plan.',
-      });
-    }
-
-    reservation = await reserveFeature(req, res, 'diet', DIET_DAILY_LIMIT);
-    if (!reservation) return;
-
-    const sex = gender === 'female' ? 'female' : 'male';
-    const bmr = sex === 'male'
-      ? 10 * w + 6.25 * h - 5 * a + 5
-      : 10 * w + 6.25 * h - 5 * a - 161;
-    const multipliers = { sedentary: 1.2, light: 1.375, moderate: 1.55, active: 1.725, veryActive: 1.9 };
-    const activityKey = Object.prototype.hasOwnProperty.call(multipliers, activity) ? activity : 'sedentary';
-    const tdee = bmr * multipliers[activityKey];
-    const bmi = w / ((h / 100) * (h / 100));
-
-    // The same 18.5 floor the app enforces with a dialog. The client is not the
-    // authority: a crafted request could otherwise buy a deficit plan for an
-    // underweight user.
-    const goalKey = goal === 'gainMuscle' || goal === 'loseWeight' ? goal : 'maintain';
-    // Compare the PRINTED BMI (one decimal), exactly like the app: 18.46 shows
-    // as "18.5" and a plan built from the raw value would refuse a goal the
-    // app itself allows.
-    const shownBmi = Math.round(bmi * 10) / 10;
-    const safeGoal = goalKey === 'loseWeight' && shownBmi < 18.5 ? 'maintain' : goalKey;
-
-    // Mirrors lib/models/diet_profile.dart, because the app prints its OWN
-    // targets next to this plan: the plan's meals have to add up to the numbers
-    // on that screen. The old figures (2.0 g/kg on a loss goal, and a plain
-    // TDEE − 500 with no floor) disagreed with it on both counts — the header
-    // said 1.8 g/kg and 1,200 kcal while the meals were built for a lower
-    // protein target and, for a small sedentary user, a sub-1,200 deficit.
-    const SAFE_MIN_KCAL = sex === 'female' ? 1200 : 1500;
-    const proteinPerKg = safeGoal === 'gainMuscle' ? 2.2 : safeGoal === 'loseWeight' ? 1.8 : 1.6;
-    const proteinTarget = Math.min(w * proteinPerKg, 180);
-
-    const rawCalTarget =
-      safeGoal === 'loseWeight' ? tdee - 500 : safeGoal === 'gainMuscle' ? tdee + 300 : tdee;
-    const calTarget = safeGoal === 'loseWeight'
-      ? Math.max(rawCalTarget, Math.round(bmr), SAFE_MIN_KCAL)
-      : rawCalTarget;
-    const fatTarget = calTarget * 0.25 / 9;
-    // Protein + fat can overshoot a low calorie target; a negative carb figure
-    // would go straight into the prompt and the app's numbers row.
-    const carbTarget = Math.max(0, (calTarget - (proteinTarget * 4) - (fatTarget * 9)) / 4);
-
-    // Diet preference: the app sends DietPreference.name. Absent/unknown
-    // values fall back to vegetarian: offering
-    // meat to someone who never opted in is the worse failure mode.
-    const wantsVegan = diet === 'vegan';
-    const wantsVeg = wantsVegan || !String(diet ?? 'vegetarian').toLowerCase().includes('non');
-    const prompt = dietPlanPrompt({
-      wantsVeg, wantsVegan, sex, a, w, h, bmi, safeGoal, activityKey, tdee, calTarget,
-      proteinTarget, carbTarget, fatTarget,
-    });
-
-    const callGemini = async (p) => {
-      const resp = await geminiGenerate({ contents: [{ parts: [{ text: p }] }] }, 'diet');
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
-      const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      if (!text) throw new Error('Empty response from AI');
-      const cleaned = text.replace(/```json?/g, '').replace(/```/g, '').trim();
-      return JSON.parse(cleaned.substring(cleaned.indexOf('{'), cleaned.lastIndexOf('}') + 1));
-    };
-
-    let plan = await callGemini(prompt);
-
-    // An instruction alone is not a guarantee — verify the returned plan and
-    // retry once with the offending items called out. If the retry still
-    // violates the diet, fail loudly rather than serve meat to a vegetarian.
-    const forbiddenFood = wantsVegan ? NON_VEGAN_RE : NON_VEG_RE;
-    if (wantsVeg && forbiddenFood.test(dietCheckText(plan, wantsVegan))) {
-      const offender = forbiddenFood.exec(dietCheckText(plan, wantsVegan))[0];
-      const retry = await callGemini(
-        `${prompt}\n\nYour previous plan was rejected: it contained forbidden items ` +
-        `("${offender}"). Regenerate the same one-day plan but strictly ` +
-        (wantsVegan
-          ? 'vegan — no animal ingredients in any meal, snack or tip.'
-          : 'vegetarian — no meat, fish, poultry, eggs or seafood in any meal, snack or tip.')
-      );
-      if (forbiddenFood.test(dietCheckText(retry, wantsVegan))) {
-        // Deliberate, user-facing message — sent as SafeError so it survives
-        // the sanitizing catch below (diet_plan.test.js pins this wording).
-        throw new SafeError(`The AI could not produce a ${wantsVegan ? 'vegan' : 'vegetarian'} plan. Please try again.`);
-      }
-      plan = retry;
-    }
-
-    res.json({ bmi: bmi.toFixed(1), bmr: Math.round(bmr), tdee: Math.round(tdee), targetCalories: Math.round(calTarget), targetProtein: proteinTarget.toFixed(0), targetCarbs: carbTarget.toFixed(0), targetFats: fatTarget.toFixed(0), plan });
-  } catch (e) {
-    if (reservation) await refundDailyAi({ firestore, reservation });
-    return sendFailure(req, res, e);
-  }
-});
 
 // The identifier an account has PROVED it owns, or null.
 //
@@ -1617,148 +1313,11 @@ function trustedIdentifier(id) {
 
 registerAdminDashboard(app, { requireAuth, identityOf, firestore, proUntilActive, sendFailure });
 
-app.post('/register', requireAuth, async (req, res) => {
-  try {
-    // The name is user data the client may choose; the IDENTITY is not — it
-    // comes from the verified token (auth.js), never from the request body.
-    const { name } = req.body;
-    // Bounded: the app caps a nickname at 15 characters, but this is a public
-    // endpoint and the value is mirrored into userIndex for every future
-    // restore, so an unbounded string (up to the 1 MB body limit) would be
-    // stored and replayed onto every device.
-    const safeName =
-      typeof name === 'string' ? name.trim().slice(0, 40) : '';
-    const id = identityOf(req);
-    const identifier = id.identifier;
-    const email = id.email;
-    if (!identifier) return res.status(400).json({ error: 'Identity required' });
-    if (email && safeName) {
-      await dbq(
-        'INSERT INTO users (phone, email, name) VALUES ($1, $2, $3) ON CONFLICT (phone) DO UPDATE SET email = $2, name = $3',
-        [identifier, email, safeName]
-      );
-    } else {
-      await dbq('INSERT INTO users (phone) VALUES ($1) ON CONFLICT (phone) DO NOTHING', [identifier]);
-    }
-    const user = await dbq('SELECT * FROM users WHERE phone = $1', [identifier]);
-    const row = user.rows[0] || {};
-    // Firestore mirror: user doc + identifier index (best-effort). NOTE: the
-    // mirror never writes `subscribed` — registration must not touch an
-    // existing user's paid state, and on the DB-less deployment the Postgres
-    // row is empty so `row.subscribed` would be undefined (which the Admin
-    // SDK rejects as an invalid field value).
-    {
-      const fUid = await firestore.resolveUid(identifier);
-      if (fUid) {
-        await firestore.set('users/' + fUid, {
-          identifier: identifier,
-          email: email || null,
-          name: safeName,
-        }, { merge: true });
-        // Only an identifier the account has proved it owns may be indexed —
-        // see trustedIdentifier().
-        if (trustedIdentifier(id) === identifier) {
-          await firestore.set('userIndex/' + identifier, { uid: fUid, name: safeName }, { merge: true });
-        }
-      }
-    }
-    res.json({ phone: row.phone || identifier, subscribed: row.subscribed || false });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-// Returns the stored profile name for an identifier (phone or email) so the
-// app can restore a previously-chosen nickname after a reinstall / on a new
-// device — an existing user must never be re-asked for a nickname.
-app.get('/user/profile', requireAuth, async (req, res) => {
-  try {
-    // Query params are ignored: the profile returned is always the caller's.
-    const id = identityOf(req);
-    const identifier = id.identifier;
-    if (!identifier) return res.status(400).json({ error: 'Identity required' });
-    // An unverified email must not read the index entry either: that document
-    // may belong to the address's real owner.
-    const indexable = trustedIdentifier(id) === identifier;
-    // Firestore first (the DB-less deployment's source of truth): the
-    // /register mirror writes userIndex/{identifier}.name so a nickname is
-    // never lost after reinstall. Falls back to Postgres when absent.
-    let name = null;
-    try {
-      const fUid = indexable ? await firestore.resolveUid(identifier) : null;
-      if (fUid && firestore.isEnabled()) {
-        const idx = await firestore.getDb().collection('userIndex').doc(identifier).get();
-        if (idx.exists && typeof idx.data().name === 'string') {
-          name = idx.data().name;
-        }
-      }
-    } catch (_) {}
-    if (name === null) {
-      const user = await dbq('SELECT name FROM users WHERE phone = $1', [identifier]);
-      name = (user.rows[0] || {}).name || null;
-    }
-    res.json({ name });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-// Saves a renamed profile to the ACCOUNT.
-//
-// GET /user/profile above is what a fresh install calls to restore the name,
-// and it reads `userIndex` — which only /register ever wrote. A rename never
-// reached it, so uninstalling and signing in again fetched the registration
-// name and visibly undid the rename. This writes every copy the restore path
-// and the boards read, so the name follows the account, not the device.
-app.post('/user/profile', requireAuth, rateLimit('/user/profile'), async (req, res) => {
-  try {
-    const raw = (req.body || {}).name;
-    const safeName = typeof raw === 'string' ? raw.trim().slice(0, 40) : '';
-    if (!safeName) return res.status(400).json({ error: 'name_required' });
 
-    const id = identityOf(req);
-    const identifier = id.identifier;
-    if (!identifier) return res.status(400).json({ error: 'Identity required' });
 
-    // Postgres is the non-Firestore deployment's store; best-effort here so a
-    // DB-less host still saves the Firestore copies below.
-    try {
-      await dbq(
-        'INSERT INTO users (phone, name) VALUES ($1, $2) ON CONFLICT (phone) DO UPDATE SET name = $2',
-        [identifier, safeName]
-      );
-    } catch (e) {
-      console.warn('name save (postgres) failed:', e && e.message);
-    }
 
-    const fUid = await firestore.resolveUid(identifier);
-    if (fUid && firestore.isEnabled()) {
-      // Same rule as /register: only an identifier the account proved it owns
-      // may be written into the shared index.
-      if (trustedIdentifier(id) === identifier) {
-        await firestore.set(
-          'userIndex/' + identifier,
-          { uid: fUid, name: safeName },
-          { merge: true }
-        );
-      }
-      await firestore.set('users/' + fUid, { name: safeName }, { merge: true });
-      // A member's leaderboard row carries its own copy of the name. Update it
-      // in place, but never create meta for an account that never joined.
-      const meta = await firestore.get(LEADERBOARD_META + '/' + fUid);
-      if (meta) {
-        await firestore.set(
-          LEADERBOARD_META + '/' + fUid,
-          { name: safeName, updatedAt: new Date() },
-          { merge: true }
-        );
-      }
-    }
-    res.json({ name: safeName });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
 function generateReferralCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -1799,174 +1358,15 @@ async function getOrCreateReferralCode(identifier) {
   return code;
 }
 
-app.post('/referral/generate', requireAuth, async (req, res) => {
-  try {
-    // A referral code belongs to the caller — the body's phone is ignored.
-    const identifier = identityOf(req).identifier;
-    if (!identifier) return res.status(400).json({ error: 'Identity required' });
-    res.json({ referral_code: await getOrCreateReferralCode(identifier) });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-app.get('/me/referral-code', requireAuth, async (req, res) => {
-  try {
-    const identifier = identityOf(req).identifier;
-    if (!identifier) return res.status(400).json({ error: 'Identity required' });
-    res.json({ referral_code: await getOrCreateReferralCode(identifier) });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-// ─── Referral reward ───────────────────────────────────────────────────────
-// A referral buys BOTH accounts 30 days of Pro — which is what the app has
-// always told the user ("both get Pro free for a month", ReferralService
-// returns 'free_month'). The old version wrote `subscribed: true` with NO end
-// date, so one code made two accounts Pro forever.
-//
-// It had two more holes:
-//   - The "already used a code" guard read only Postgres. Production runs
-//     Firestore-only, so that query always came back empty and the guard never
-//     fired — a code could be applied again and again, and the referrer earned
-//     permanent Pro each time.
-//   - Self-referral was only blocked by comparing the referrer's PHONE, which
-//     is NULL on the Firestore-only path, against a non-null identifier — so
-//     the check could never succeed there.
-//
-// Now the Firestore transaction is the authority: it checks "already used"
-// and grants the window in one atomic step, and self-referral is blocked by
-// UID as well as by identifier.
-app.post('/referral/apply', requireAuth, rateLimit('/referral/apply'), (req, res) => {
-  return res.status(410).json({ error: 'referral_rewards_discontinued' });
-});
 
-app.get('/meals/:phone', requireAuth, async (req, res) => {
-  try {
-    // Legacy route: the path identifier is ignored, so a valid token can only
-    // ever read its OWN meals.
-    const phone = identityOf(req).identifier;
-    const result = await dbq('SELECT * FROM meals WHERE phone = $1 ORDER BY date DESC', [phone]);
-    res.json(result.rows);
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-// ─── Meal backup ───────────────────────────────────────────────────────────
-// REMOVED: GET /meals/list/:phone and POST /meals/remove (audit).
-// A comment here used to claim "the app's MealSyncService always used" them,
-// which is false: MealSyncService writes and reads the `meals` COLLECTION IN
-// CLOUD FIRESTORE directly (lib/services/meal_sync_service.dart), and there is
-// not a single `meals/list` or `meals/remove` string anywhere in the app. They
-// date from Phase 1 (f2ff4c5), before that migration. Dead routes are attack
-// surface for nothing in return, so they are gone.
-app.post('/meals/sync', requireAuth, rateLimit('/meals/sync'), async (req, res) => {
-  try {
-    const { meals, meal } = req.body;
-    const caller = identityOf(req);
-    const phone = caller.identifier;
-    const replaceAll = Array.isArray(meals);
-    // The app's single-meal sync posts { phone, meal }; the bulk path posts
-    // { phone, meals: [...] }. Accept both so Firestore mirrors real traffic.
-    const mealList = replaceAll ? meals : (meal ? [meal] : null);
-    if (!phone || !mealList) return res.status(400).json({ error: 'Phone and meals required' });
-    if (mealList.length > 400 || mealList.some((row) =>
-      !row || typeof row !== 'object' || Array.isArray(row) ||
-      !/^[A-Za-z0-9._:-]{1,120}$/.test(String(row.id || '')) ||
-      !row.date || Number.isNaN(Date.parse(row.date)))) {
-      return res.status(400).json({ error: 'Invalid meals' });
-    }
-    if (dbAvailable) {
-      const client = await pool.connect();
-      try {
-        // ONE transaction: the old code deleted every meal and then inserted
-        // them one by one on autocommit, so a failure midway (a bad date, a
-        // dropped connection) left the user's history truncated with no way
-        // back. Either the whole sync lands or nothing changes.
-        await client.query('BEGIN');
-        // A legacy client can post one edited meal. Replacing the entire
-        // history in that case silently erased every other meal in Postgres
-        // and its Firestore mirror.
-        if (replaceAll) await client.query('DELETE FROM meals WHERE phone = $1', [phone]);
-        for (const row of mealList) {
-          if (!row || typeof row !== 'object') continue;
-          await client.query(
-            `INSERT INTO meals (id, phone, date, name, category, calories, protein, carbs, fats, fiber, serving)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-             ON CONFLICT (id) DO UPDATE SET
-               date = EXCLUDED.date, name = EXCLUDED.name, category = EXCLUDED.category,
-               calories = EXCLUDED.calories, protein = EXCLUDED.protein,
-               carbs = EXCLUDED.carbs, fats = EXCLUDED.fats, fiber = EXCLUDED.fiber,
-               serving = EXCLUDED.serving
-             WHERE meals.phone = EXCLUDED.phone`,
-            [row.id, phone, row.date, row.name, row.category, row.calories, row.protein, row.carbs, row.fats, row.fiber, row.serving]
-          );
-        }
-        await client.query('COMMIT');
-      } catch (e) {
-        try { await client.query('ROLLBACK'); } catch (_) {}
-        throw e;
-      } finally {
-        client.release();
-      }
-    }
 
-    // Mirror legacy meal writes to Firestore, where the current app reads them.
-    // Return a retryable error if the mirror fails.
-    let mirrorOk = false;
-    {
-      const fUid = caller.uid || await firestore.resolveUid(phone);
-      if (fUid) {
-        try {
-          const db = firestore.getDb();
-          const col = db.collection('meals');
-          if (replaceAll) {
-            const snap = await col.where('uid', '==', fUid).get();
-            // Firestore permits at most 500 writes per commit. Long histories
-            // used to leave Postgres updated while the mirror failed outright.
-            for (let i = 0; i < snap.docs.length; i += 400) {
-              const batch = db.batch();
-              snap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
-              await batch.commit();
-            }
-          }
-          for (let i = 0; i < mealList.length; i += 400) {
-            const batch = db.batch();
-            for (const m of mealList.slice(i, i + 400)) {
-              // The doc id is namespaced by uid. Admin SDK writes bypass rules.
-              batch.set(col.doc(fUid + ':' + m.id), {
-                uid: fUid,
-                mealId: m.id,
-                date: new Date(m.date),
-                name: m.name || '',
-                category: m.category || '',
-                calories: m.calories || 0,
-                protein: m.protein || 0,
-                carbs: m.carbs || 0,
-                fats: m.fats || 0,
-                fiber: m.fiber || 0,
-                serving: m.serving || '',
-                createdAt: new Date(),
-              });
-            }
-            await batch.commit();
-          }
-          mirrorOk = true;
-        } catch (e) {
-          console.error('Firestore meals mirror failed:', e.message);
-        }
-      }
-    }
-    if (firestore.isEnabled() && !mirrorOk) {
-      return res.status(503).json({ error: 'meal_sync_pending' });
-    }
-    res.json({ synced: true });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
+
+
+
+
 
 // ─── Meal photo cloud backup (Pro, opt-in) ─────────────────────────────────
 // The app (lib/services/meal_photo_sync.dart) uploads, restores and deletes a
@@ -2004,133 +1404,11 @@ async function ownedMeal(uid, mealId) {
   }
 }
 
-app.post(
-  '/meals/:mealId/photo',
-  requireAuth,
-  rateLimit('/meals/photo'),
-  upload.single('image'),
-  async (req, res) => {
-    try {
-      const id = identityOf(req);
-      const mealId = String(req.params.mealId || '');
-      if (!id.uid) return res.status(400).json({ error: 'identity_required' });
-      if (!MEAL_ID_RE.test(mealId)) {
-        return res.status(400).json({ error: 'bad_meal_id' });
-      }
-      if (!firestore.isEnabled()) {
-        return res.status(503).json({ error: 'photo_backup_unavailable' });
-      }
-      if (!req.file || !req.file.buffer || !req.file.buffer.length) {
-        return res.status(400).json({ error: 'No image uploaded' });
-      }
-      // Pro gate: the Settings toggle is cosmetic on its own, so the server
-      // decides. A lapsed Pro account keeps the copies it already has and can
-      // still delete them — it just cannot store new ones.
-      const ent = await entitlementsFor(id);
-      if (!ent.subscribed) return res.status(403).json({ error: 'pro_required' });
-      if (!(await ownedMeal(id.uid, mealId))) {
-        return res.status(404).json({ error: 'meal_not_found' });
-      }
-      // Re-encode instead of storing what arrived: a camera original would not
-      // fit in a Firestore document, and EXIF (GPS included) has no business in
-      // a backup.
-      let jpeg;
-      try {
-        jpeg = await sharp(req.file.buffer, { limitInputPixels: 24_000_000 })
-          .rotate()
-          .resize({
-            width: 1280,
-            height: 1280,
-            fit: 'inside',
-            withoutEnlargement: true,
-          })
-          .jpeg({ quality: 72, mozjpeg: true })
-          .toBuffer();
-      } catch (_) {
-        return res.status(400).json({ error: 'not_an_image' });
-      }
-      if (jpeg.length > PHOTO_DOC_MAX_BYTES) {
-        return res.status(413).json({ error: 'image_too_large' });
-      }
-      const saved = await firestore.set('mealPhotos/' + photoDocId(id.uid, mealId), {
-        uid: id.uid,
-        mealId: mealId,
-        contentType: 'image/jpeg',
-        bytes: jpeg.length,
-        data: jpeg.toString('base64'),
-        updatedAt: new Date(),
-      });
-      if (!saved) return res.status(503).json({ error: 'photo_not_saved' });
-      res.json({ ok: true, bytes: jpeg.length });
-    } catch (e) {
-      return sendFailure(req, res, e);
-    }
-  }
-);
 
-app.get('/meals/:mealId/photo', requireAuth, async (req, res) => {
-  try {
-    const id = identityOf(req);
-    const mealId = String(req.params.mealId || '');
-    if (!id.uid) return res.status(400).json({ error: 'identity_required' });
-    if (!MEAL_ID_RE.test(mealId)) {
-      return res.status(400).json({ error: 'bad_meal_id' });
-    }
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'photo_backup_unavailable' });
-    }
-    const doc = await firestore
-      .getDb()
-      .collection('mealPhotos')
-      .doc(photoDocId(id.uid, mealId))
-      .get();
-    const data = doc.exists ? doc.data() || {} : null;
-    // Someone else's photo answers 404, same as a missing one: the owner check
-    // must not tell a stranger which meal ids have backups.
-    if (!data || data.uid !== id.uid || typeof data.data !== 'string') {
-      return res.status(404).json({ error: 'not_found' });
-    }
-    res.json({
-      data: data.data,
-      contentType: data.contentType || 'image/jpeg',
-      bytes: typeof data.bytes === 'number' ? data.bytes : null,
-    });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-app.delete('/meals/:mealId/photo', requireAuth, async (req, res) => {
-  try {
-    const id = identityOf(req);
-    const mealId = String(req.params.mealId || '');
-    if (!id.uid) return res.status(400).json({ error: 'identity_required' });
-    if (!MEAL_ID_RE.test(mealId)) {
-      return res.status(400).json({ error: 'bad_meal_id' });
-    }
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'photo_backup_unavailable' });
-    }
-    // Deleting rides on ownership only, never on the Pro flag: a lapsed
-    // account must still be able to remove the backups it already has.
-    const ref = firestore
-      .getDb()
-      .collection('mealPhotos')
-      .doc(photoDocId(id.uid, mealId));
-    const doc = await ref.get();
-    if (doc.exists && (doc.data() || {}).uid === id.uid) {
-      try {
-        await ref.delete();
-      } catch (e) {
-        console.error('mealPhotos delete failed:', e && e.message ? e.message : e);
-        return res.status(503).json({ error: 'photo_not_deleted' });
-      }
-    }
-    res.json({ ok: true });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
+
+
+
 
 // ─── Leaderboard: server-scored weekly boards ───────────────────────────────
 // The app posts its raw activity once per sync; the SERVER scores it with
@@ -2356,68 +1634,9 @@ async function writeStepDays(db, uid, days) {
   return ok;
 }
 
-// ── Account-scoped step history ──────────────────────────────────────────
-//
-// Steps used to reach the server only through /leaderboard/sync, which rejects
-// an account that has not joined a board (`area_required`). So a non-member's
-// walking lived on one phone only and a reinstall destroyed it. These two
-// routes store the per-day totals against the verified account instead, which
-// is what makes "delete and reinstall, sign in, steps are back" true — with or
-// without Health Connect and with or without a leaderboard entry.
-app.post('/steps/sync', requireAuth, rateLimit('/steps/sync'), async (req, res) => {
-  try {
-    const uid = identityOf(req).uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'steps_unavailable' });
-    }
-    const db = firestore.getDb();
-    const incoming = normalizeDayMap((req.body || {}).days);
-    const stored = await readStepDays(db, uid);
-    const merged = { ...stored };
-    const today = lb.todayKey();
-    let changed = false;
-    for (const [day, steps] of Object.entries(incoming)) {
-      // A future day cannot have been walked yet: a phone whose clock is ahead
-      // would otherwise pre-load the rest of the week.
-      if (day > today) continue;
-      // A day that is more than a day old is final. Without this a modified
-      // app could keep topping up every past day of the week it liked.
-      if (lb.stepDayFrozen(day, today)) continue;
-      // Every day has a plausible maximum. Today's grows with the elapsed
-      // hours (`stepCeiling`); a past day is capped at a full day's walking.
-      // This is the only path that writes step history without a board, so it
-      // needs the same ceiling the scoring pass applies.
-      const ceiling =
-        day === today ? lb.stepCeiling() : lb.MAX_PAST_DAY_STEPS;
-      const claim = Math.min(steps, ceiling);
-      // A day only grows. A device that has been offline for a week must not
-      // overwrite a fuller history another device already uploaded.
-      if (claim > (merged[day] || 0)) {
-        merged[day] = claim;
-        changed = true;
-      }
-    }
-    if (changed) await writeStepDays(db, uid, merged);
-    res.json({ ok: true, stepDays: merged });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-app.get('/steps/me', requireAuth, async (req, res) => {
-  try {
-    const uid = identityOf(req).uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'steps_unavailable' });
-    }
-    const stepDays = await readStepDays(firestore.getDb(), uid);
-    res.json({ stepDays });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
+
+
 
 function habitsCompletedOn(habitData, key) {
   const list =
@@ -2595,359 +1814,11 @@ async function reconcilePriorWeek(db, uid, body, week, today, pro, moderation, r
   })));
 }
 
-app.post(
-  '/leaderboard/sync',
-  requireAuth,
-  rateLimit('/leaderboard/sync'),
-  async (req, res) => {
-    try {
-      const id = identityOf(req);
-      const uid = id.uid;
-      if (!uid) return res.status(400).json({ error: 'identity_required' });
-      if (!firestore.isEnabled()) {
-        return res.status(503).json({ error: 'leaderboard_unavailable' });
-      }
-      const db = firestore.getDb();
-      const body = req.body && typeof req.body === 'object' ? req.body : {};
 
-      // Field names as seen in the shipped 1.5.22 build, with the obvious
-      // aliases tolerated so an app build that nests them still syncs.
-      const area = body.location || body.area || body.profile || {};
-      const state = lb.stateKey(
-        body.stateKey || body.state || area.stateKey || area.state
-      );
-      const district = lb.slug(
-        body.districtKey || body.district || area.districtKey || area.district || ''
-      );
-      if (!state || !district) {
-        return res.status(400).json({ error: 'area_required' });
-      }
 
-      const week = lb.isoWeek();
-      const today = lb.todayKey();
-      const moderationDoc = await db.collection('leaderboardModeration').doc(uid).get();
-      const moderation = moderationDoc.exists ? moderationDoc.data() : null;
-      if (moderation?.suspended === true) {
-        return res.status(403).json({ error: 'leaderboard_suspended' });
-      }
 
-      // ── Where this account competes, with the 3-moves-a-week limit ──────
-      let meta = null;
-      try {
-        const doc = await db.collection(LEADERBOARD_META).doc(uid).get();
-        meta = (doc.exists ? doc.data() : null) || null;
-      } catch (_) {}
-      let moves = Number(meta && meta.week === week.week ? meta.moves : 0) || 0;
-      let finalState = state;
-      let finalDistrict = district;
-      let locationLocked = false;
-      const sameArea =
-        !!meta && meta.stateKey === state && meta.districtKey === district;
-      if (
-        meta &&
-        meta.week === week.week &&
-        !sameArea &&
-        moves >= MAX_MOVES_PER_WEEK
-      ) {
-        // Out of moves: keep them on the board they already compete in.
-        finalState = lb.stateKey(meta.stateKey) || state;
-        finalDistrict = lb.slug(meta.districtKey || '') || district;
-        locationLocked = true;
-      } else if (meta && !sameArea) {
-        moves = Math.min(moves + 1, MAX_MOVES_PER_WEEK);
-      }
 
-      const scopes = lb.boardsFor(finalState, finalDistrict);
 
-      // Movement is the one bucket no stored document proves, so the free
-      // tier's step ceiling is enforced server-side too: a modified client
-      // must not be able to buy the whole 100 movement points.
-      const pro = await isProAccount(id);
-      // A final Sunday log can arrive after the week rolls over. Refresh
-      // existing prior-week rows during the first two days of the new week.
-      try {
-        await reconcilePriorWeek(db, uid, body, week, today, pro, moderation,
-          (previous) => scopes.map((scope) => db.collection('leaderboard')
-            .doc(previous.week).collection('scopes').doc(scope).collection('entries').doc(uid)));
-      } catch (e) {
-        console.error('[leaderboard] prior week refresh failed:', e && e.message);
-      }
-      const { dayPoints, weekPoints: scoredWeekPoints, stepLog } = await scoreWeekFacts(
-        db,
-        uid,
-        body,
-        week,
-        today,
-        pro ? null : FREE_STEP_CAP
-      );
-      const weekPoints = moderation?.resetWeek === week.week ? 0 : scoredWeekPoints;
-
-      // ── Display name, unique on the board it lands on ──────────────────
-      const claimedName =
-        typeof body.name === 'string' && body.name.trim()
-          ? body.name
-          : typeof body.displayName === 'string' && body.displayName.trim()
-            ? body.displayName
-            : (meta && meta.name) || '';
-      const name = await claimName(db, week.week, scopes[2], uid, claimedName);
-      // The picture rides with the row: the boards are read straight from
-      // these documents by every other phone, so the avatar has to be in them.
-      const avatar = lb.publicAvatar(body.avatar);
-
-      // Persist the merged step history BEFORE the board write: a board that
-      // survives without its steps would score zero tomorrow.
-      await writeStepDays(db, uid, stepLog);
-
-      // ── Write the three boards ─────────────────────────────────────────
-      // Queued as plain operations, committed in chunks (see commitOps): a
-      // commit is capped at 500 operations, and the cleanup below used to queue
-      // a delete for EVERY scope in the week. That collection grows with each
-      // district that scores (India has 700+), so one week could exceed the cap
-      // and fail the whole sync for everyone — stalling the feature.
-      const ops = [];
-      // Marker documents: a scope (or week) that only holds subcollections is
-      // invisible to `.get()`, and both the stale-board cleanup below and the
-      // cleanup cron enumerate these collections.
-      const weekRef = db.collection('leaderboard').doc(week.week);
-      ops.push({
-        ref: weekRef,
-        data: { week: week.week, startDate: week.dates[0], updatedAt: new Date() },
-      });
-      for (const scope of scopes) {
-        ops.push({
-          ref: weekRef.collection('scopes').doc(scope),
-          data: { scope, week: week.week, updatedAt: new Date() },
-        });
-        ops.push({
-          ref: db
-            .collection('leaderboard')
-            .doc(week.week)
-            .collection('scopes')
-            .doc(scope)
-            .collection('entries')
-            .doc(uid),
-          data: {
-            uid,
-            name,
-            // The comparison key for name uniqueness: one equality query can
-            // then answer "is this name taken?" without reading the board.
-            nameKey: lb.nameKey(name),
-            avatar,
-            points: weekPoints,
-            week: week.week,
-            scope,
-            stateKey: finalState,
-            districtKey: finalDistrict,
-            updatedAt: new Date(),
-          },
-        });
-      }
-      // Leaving a district must not leave a row behind on the old board. Only
-      // the boards this account was actually on can hold such a row, and the
-      // meta document remembers that area — so the cleanup is the account's own
-      // three boards, never every scope in the week.
-      const previousState = meta ? lb.stateKey(meta.stateKey) : null;
-      const previousDistrict = meta ? lb.slug(meta.districtKey || '') : '';
-      if (previousState && previousDistrict) {
-        for (const scope of lb.boardsFor(previousState, previousDistrict)) {
-          if (scopes.includes(scope)) continue;
-          for (let offset = 0; offset < 4; offset++) {
-            const oldWeek = lb.isoWeek(Date.now() - offset * 7 * 86400000).week;
-            ops.push({
-              ref: db.collection('leaderboard').doc(oldWeek)
-                .collection('scopes').doc(scope).collection('entries').doc(uid),
-              del: true,
-            });
-          }
-        }
-      }
-      await commitOps(db, ops);
-
-      const metaSet = await firestore.set(LEADERBOARD_META + '/' + uid, {
-        week: week.week,
-        stateKey: finalState,
-        districtKey: finalDistrict,
-        moves,
-        name,
-        avatar,
-        joined: true,
-        updatedAt: new Date(),
-      });
-      if (!metaSet) {
-        console.error('[leaderboard/sync] meta write failed for', uid);
-      }
-
-      res.json({
-        ok: true,
-        status: 'ok',
-        week: week.week,
-        weekId: week.week,
-        scopes,
-        points: weekPoints,
-        todayPoints: dayPoints
-          .filter((d) => d.dateKey === today)
-          .reduce((sum, d) => sum + d.points, 0),
-        dayPoints,
-        stepDays: stepLog,
-        name,
-        stateKey: finalState,
-        districtKey: finalDistrict,
-        locationLocked,
-      });
-    } catch (e) {
-      return sendFailure(req, res, e);
-    }
-  }
-);
-
-// ─── Restore this account's leaderboard state ──────────────────────────────
-// Join state, area and step history used to live ONLY in the phone's
-// SharedPreferences, so uninstalling the app (or signing in on a new phone)
-// lost all three: the page asked a joined user to join again, and yesterday's
-// movement points vanished because the step totals that produced them were
-// gone. This route is the restore path for a fresh install.
-app.get('/leaderboard/me', requireAuth, async (req, res) => {
-  try {
-    const id = identityOf(req);
-    const uid = id.uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'leaderboard_unavailable' });
-    }
-    const db = firestore.getDb();
-    const week = lb.isoWeek();
-    const today = lb.todayKey();
-
-    const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
-    const name = meta && typeof meta.name === 'string' ? meta.name : '';
-    const state = meta ? lb.stateKey(meta.stateKey) : null;
-    const district = meta ? lb.slug(meta.districtKey || '') : '';
-
-    let joined = !!(meta && meta.joined === true);
-    // Meta documents written by the OLD sync had no `joined` field, and that
-    // sync only ever wrote one for an account that had joined. Absence of the
-    // flag is therefore a join, not a leave (a leave deleted the document).
-    if (meta && typeof meta.joined === 'undefined' && state && district) {
-      joined = true;
-    }
-    if (!joined && state && district) {
-      // Legacy rows (written before `joined` existed) still count as joined
-      // while this week's entry is on the account's country board.
-      try {
-        const entry = await db
-          .collection('leaderboard')
-          .doc(week.week)
-          .collection('scopes')
-          .doc(lb.boardsFor(state, district)[0])
-          .collection('entries')
-          .doc(uid)
-          .get();
-        joined = entry.exists;
-      } catch (_) {}
-    }
-
-    res.json({
-      ok: true,
-      joined,
-      name,
-      stateKey: state,
-      districtKey: district,
-      week: week.week,
-      weekId: week.week,
-      today,
-      stepDays: await readStepDays(db, uid),
-    });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
-
-app.post('/leaderboard/leave', requireAuth, async (req, res) => {
-  try {
-    const id = identityOf(req);
-    const uid = id.uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'leaderboard_unavailable' });
-    }
-    const db = firestore.getDb();
-    const week = lb.isoWeek().week;
-    const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
-    const state = meta ? lb.stateKey(meta.stateKey) : null;
-    const district = meta ? lb.slug(meta.districtKey || '') : '';
-
-    // One batched delete, aimed at the boards this account could be on.
-    //
-    // This used to read EVERY scope in the week and then make one request per
-    // row, and it only ever cleaned the CURRENT week — last week's row (name
-    // and points included) stood until the 28-day cron. Now the account's own
-    // area tells us the three boards, the weeks still inside retention are
-    // covered, and the whole thing is one commit (chunked, see commitOps).
-    const weeks = [week];
-    for (let i = 1; i < 4; i++) {
-      weeks.push(lb.isoWeek(Date.now() - i * 7 * 86400000).week);
-    }
-    const ops = [];
-    if (state && district) {
-      for (const w of weeks) {
-        for (const scope of lb.boardsFor(state, district)) {
-          ops.push({
-            ref: db
-              .collection('leaderboard')
-              .doc(w)
-              .collection('scopes')
-              .doc(scope)
-              .collection('entries')
-              .doc(uid),
-            del: true,
-          });
-        }
-      }
-    } else {
-      // Legacy meta without an area: the scope list is the only way to find the
-      // rows, and only the current week is enumerable cheaply.
-      try {
-        const scopesSnap = await db
-          .collection('leaderboard')
-          .doc(week)
-          .collection('scopes')
-          .get();
-        for (const doc of scopesSnap.docs) {
-          ops.push({ ref: doc.ref.collection('entries').doc(uid), del: true });
-        }
-      } catch (e) {
-        console.error(
-          '[leaderboard/leave] board read failed:',
-          e && e.message ? e.message : e
-        );
-        return res.status(503).json({ error: 'leaderboard_unavailable' });
-      }
-    }
-    try {
-      await commitOps(db, ops);
-    } catch (e) {
-      console.error(
-        '[leaderboard/leave] board delete failed:',
-        e && e.message ? e.message : e
-      );
-      return res.status(503).json({ error: 'leaderboard_unavailable' });
-    }
-    // Keep the meta document, marked as left. Deleting it (what this used to
-    // do) threw away the only server-side memory of the join, so a reinstall
-    // could not tell "never joined" from "joined and left" and asked the user
-    // to join again with an account that was already on the board.
-    await firestore.set(LEADERBOARD_META + '/' + uid, {
-      ...(meta || {}),
-      joined: false,
-      moves: meta?.week === week ? (Number(meta.moves) || 0) : 0,
-      week,
-      updatedAt: new Date(),
-    });
-    res.json({ ok: true, joined: false });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
 // ─── Private friends leagues (Pro) ─────────────────────────────────────────
 //
@@ -3270,539 +2141,23 @@ const INVITE_EVENTS = new Set([
   'join_fail',
 ]);
 
-app.post('/join/event', rateLimit('/join/event'), async (req, res) => {
-  try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const event = typeof body.event === 'string' ? body.event : '';
-    // Validate before anything else, so the contract holds even where
-    // Firestore is not configured.
-    if (!INVITE_EVENTS.has(event)) {
-      return res.status(400).json({ error: 'invalid_event' });
-    }
-    if (!firestore.isEnabled()) return res.json({ ok: true, skipped: true });
-    const code = normalizeFriendCode(body.code) || '';
-    const id = crypto.randomBytes(8).toString('hex');
-    await firestore.set('inviteEvents/' + id, {
-      event,
-      code,
-      at: new Date(),
-    });
-    return res.json({ ok: true });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-app.post('/friends/league', requireAuth, rateLimit('/friends/league'), async (req, res) => {
-  try {
-    const id = identityOf(req);
-    const uid = id.uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'friends_unavailable' });
-    }
-    if (await isLeaderboardSuspended(uid)) {
-      return res.status(403).json({ error: 'leaderboard_suspended' });
-    }
-    if (!(await isProAccount(id))) {
-      return res.status(403).json({ error: 'pro_required' });
-    }
 
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const ids = await friendIndexIds(uid);
-    if (ids.length >= FRIEND_MAX_LEAGUES) {
-      return res.status(409).json({
-        error: 'too_many_leagues',
-        limit: FRIEND_MAX_LEAGUES,
-      });
-    }
 
-    // A code must be unique FOREVER: friendCodes is the lookup, so a collision
-    // would deliver an invite to a stranger's league.
-    let code = null;
-    for (let attempt = 0; attempt < 6 && !code; attempt++) {
-      const candidate = friendCode();
-      const taken = await firestore.get(FRIEND_CODES + '/' + candidate);
-      if (!taken) code = candidate;
-    }
-    if (!code) return res.status(503).json({ error: 'code_unavailable' });
 
-    const week = lb.isoWeek().week;
-    const leagueId = crypto.randomBytes(9).toString('hex');
-    const league = {
-      name: cleanLeagueName(body.name),
-      code,
-      ownerUid: uid,
-      createdAt: new Date(),
-      week,
-      memberCount: 1,
-    };
-    const displayName = lb.publicName(
-      typeof body.displayName === 'string' ? body.displayName : ''
-    );
-    const ownerAvatar = lb.publicAvatar(body.avatar);
 
-    await firestore.set(FRIEND_LEAGUE + '/' + leagueId, league);
-    await firestore.set(FRIEND_CODES + '/' + code, {
-      leagueId,
-      createdAt: new Date(),
-    });
-    await firestore.set(FRIEND_LEAGUE + '/' + leagueId + '/members/' + uid, {
-      uid,
-      name: displayName,
-      avatar: ownerAvatar,
-      joinedAt: new Date(),
-    });
-    // A zero row now, so the owner sees themselves on the board before the
-    // first score sync rather than an "empty" league.
-    await firestore.set(
-      FRIEND_LEAGUE + '/' + leagueId + '/weeks/' + week + '/entries/' + uid,
-      {
-        uid,
-        name: displayName,
-        avatar: ownerAvatar,
-        points: 0,
-        week,
-        updatedAt: new Date(),
-      }
-    );
-    await saveFriendIndexIds(uid, [...ids, leagueId]);
 
-    res.json({
-      ok: true,
-      league: await friendLeagueView(leagueId, league, week, uid),
-    });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-// What a code points at, without joining. Lets the app say "that invite
-// expired" or "that league is full" before it opens a league screen or sends
-// a free account into the paywall, instead of failing after the fact.
-app.get('/friends/invite/:code', requireAuth, async (req, res) => {
-  try {
-    const uid = identityOf(req).uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'friends_unavailable' });
-    }
-    const code = normalizeFriendCode(req.params.code);
-    if (!code) return res.status(400).json({ error: 'invalid_code' });
-    const pointer = await firestore.get(FRIEND_CODES + '/' + code);
-    const leagueId =
-      pointer && typeof pointer.leagueId === 'string' ? pointer.leagueId : null;
-    const league = leagueId
-      ? await firestore.get(FRIEND_LEAGUE + '/' + leagueId)
-      : null;
-    if (!leagueId || !league) {
-      return res.status(404).json({ error: 'code_not_found' });
-    }
-    const members = await friendMembers(leagueId);
-    const ids = await friendIndexIds(uid);
-    return res.json({
-      ok: true,
-      valid: true,
-      code,
-      name: cleanLeagueName(league.name),
-      memberCount: members.length,
-      full: members.length >= FRIEND_MAX_MEMBERS,
-      alreadyMember: ids.includes(leagueId),
-    });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-app.post('/friends/join', requireAuth, rateLimit('/friends/join'), async (req, res) => {
-  try {
-    const id = identityOf(req);
-    const uid = id.uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'friends_unavailable' });
-    }
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const code = normalizeFriendCode(body.code);
-    if (!code) return res.status(400).json({ error: 'invalid_code' });
-    const db = firestore.getDb();
-    const pro = await isProAccount(id);
-    const week = lb.isoWeek().week;
-    const joinerName = lb.publicName(body.displayName);
-    const joinerAvatar = lb.publicAvatar(body.avatar);
-    const pointerRef = db.collection(FRIEND_CODES).doc(code);
-    const indexRef = db.collection(FRIEND_INDEX).doc(uid);
-    const moderationRef = db.collection('leaderboardModeration').doc(uid);
-    const result = await db.runTransaction(async (tx) => {
-      const [pointer, index, moderation] = await Promise.all([
-        tx.get(pointerRef), tx.get(indexRef), tx.get(moderationRef),
-      ]);
-      if (moderation.data()?.suspended === true) return { error: 'leaderboard_suspended' };
-      const leagueId = pointer.data()?.leagueId;
-      if (typeof leagueId !== 'string') return { error: 'code_not_found' };
-      const leagueRef = db.collection(FRIEND_LEAGUE).doc(leagueId);
-      const memberRef = leagueRef.collection('members').doc(uid);
-      const [league, member] = await Promise.all([tx.get(leagueRef), tx.get(memberRef)]);
-      if (!league.exists || league.data()?.closing) return { error: 'code_not_found' };
-      const ids = Array.isArray(index.data()?.ids)
-        ? [...new Set(index.data().ids.filter(v => typeof v === 'string'))] : [];
-      if (member.exists) return { leagueId, alreadyMember: true, trialDays: 0 };
-      if (ids.length >= FRIEND_MAX_LEAGUES) return { error: 'too_many_leagues' };
-      const count = Number(league.data()?.memberCount) || 0;
-      if (count >= FRIEND_MAX_MEMBERS) return { error: 'league_full' };
-      if (!pro) return { error: 'pro_required' };
-      const trialDays = 0;
-      tx.set(memberRef, { uid, name: joinerName, avatar: joinerAvatar,
-        joinedAt: new Date(), via: 'invite', invitedByCode: code });
-      tx.set(leagueRef.collection('weeks').doc(week).collection('entries').doc(uid),
-        { uid, name: joinerName, avatar: joinerAvatar, points: 0, week, updatedAt: new Date() });
-      tx.set(leagueRef, { memberCount: count + 1 }, { merge: true });
-      tx.set(indexRef, { ids: [...new Set([...ids, leagueId])], updatedAt: new Date() });
-      return { leagueId, alreadyMember: false, trialDays };
-    });
-    if (result.error) {
-      const status = result.error === 'code_not_found' ? 404 :
-        ['pro_required', 'leaderboard_suspended'].includes(result.error) ? 403 : 409;
-      return res.status(status).json({ error: result.error });
-    }
-    const { leagueId, trialDays, alreadyMember } = result;
-    const league = await firestore.get(FRIEND_LEAGUE + '/' + leagueId);
-    const fresh =
-      (await firestore.get(FRIEND_LEAGUE + '/' + leagueId)) || league;
-    res.json({
-      ok: true,
-      trialDays,
-      alreadyMember,
-      league: await friendLeagueView(leagueId, fresh, week, uid),
-    });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-app.get('/friends/leagues', requireAuth, async (req, res) => {
-  try {
-    const uid = identityOf(req).uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'friends_unavailable' });
-    }
-    res.json({
-      ok: true,
-      week: lb.isoWeek().week,
-      leagues: await listFriendLeagues(uid),
-    });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-// Match a Pro member into this week's public district squad. The area comes
-// from server-owned leaderboardMeta, never from a client-supplied district.
-app.post('/friends/open-squad', requireAuth, rateLimit('/friends/join'), async (req, res) => {
-  try {
-    const id = identityOf(req);
-    const uid = id.uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) return res.status(503).json({ error: 'friends_unavailable' });
-    if (await isLeaderboardSuspended(uid)) {
-      return res.status(403).json({ error: 'leaderboard_suspended' });
-    }
-    if (!(await isProAccount(id))) return res.status(403).json({ error: 'pro_required' });
-    const week = lb.isoWeek().week;
-    const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
-    const state = lb.stateKey(meta?.stateKey);
-    const district = lb.slug(meta?.districtKey || '');
-    if (meta?.joined !== true || !state || !district) {
-      return res.status(409).json({ error: 'join_district_first' });
-    }
-    const leagueId = OPEN_SQUAD_PREFIX + crypto.createHash('sha256')
-      .update([week, state, district].join(':')).digest('hex').slice(0, 24);
-    const db = firestore.getDb();
-    const leagueRef = db.collection(FRIEND_LEAGUE).doc(leagueId);
-    const memberRef = leagueRef.collection('members').doc(uid);
-    const indexRef = db.collection(FRIEND_INDEX).doc(uid);
-    const entryRef = leagueRef.collection('weeks').doc(week).collection('entries').doc(uid);
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const name = lb.publicName(body.displayName);
-    const avatar = lb.publicAvatar(body.avatar);
-    const result = await db.runTransaction(async (tx) => {
-      const [leagueSnap, memberSnap, indexSnap] = await Promise.all([
-        tx.get(leagueRef), tx.get(memberRef), tx.get(indexRef),
-      ]);
-      const current = leagueSnap.data() || null;
-      const ids = Array.isArray(indexSnap.data()?.ids)
-        ? [...new Set(indexSnap.data().ids.filter((v) =>
-          typeof v === 'string' && (!v.startsWith(OPEN_SQUAD_PREFIX) || v === leagueId)))]
-        : [];
-      if (memberSnap.exists) return 'already_member';
-      if (current?.closing) return 'league_full';
-      if (ids.length >= FRIEND_MAX_LEAGUES) return 'too_many_leagues';
-      if ((Number(current?.memberCount) || 0) >= FRIEND_MAX_MEMBERS) return 'league_full';
-      const league = current || {
-        name: district.replace(/-/g, ' ') + ' squad', code: '', ownerUid: '',
-        week, stateKey: state, districtKey: district, public: true,
-        createdAt: new Date(), memberCount: 0,
-      };
-      tx.set(leagueRef, { ...league, memberCount: (Number(league.memberCount) || 0) + 1 });
-      tx.set(memberRef, { uid, name, avatar, via: 'open_squad', joinedAt: new Date() });
-      tx.set(entryRef, { uid, name, avatar, points: 0, week, updatedAt: new Date() });
-      tx.set(indexRef, { ids: [...ids, leagueId], updatedAt: new Date() });
-      return 'joined';
-    });
-    if (result === 'too_many_leagues' || result === 'league_full') {
-      return res.status(409).json({ error: result });
-    }
-    const league = await firestore.get(FRIEND_LEAGUE + '/' + leagueId);
-    return res.json({ ok: true, alreadyMember: result === 'already_member',
-      league: await friendLeagueView(leagueId, league, week, uid) });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-// Scores the week once and writes the row into every league this account is
-// still a member of. The phone sends the same raw facts as the public sync; the
-// server decides every point.
-app.post('/friends/sync', requireAuth, rateLimit('/friends/sync'), async (req, res) => {
-  try {
-    const id = identityOf(req);
-    const uid = id.uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'friends_unavailable' });
-    }
-    const db = firestore.getDb();
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const week = lb.isoWeek();
-    const today = lb.todayKey();
-    const moderationDoc = await db.collection('leaderboardModeration').doc(uid).get();
-    const moderation = moderationDoc.exists ? moderationDoc.data() : null;
-    if (moderation?.suspended === true) {
-      return res.status(403).json({ error: 'leaderboard_suspended' });
-    }
 
-    const ids = await friendIndexIds(uid);
-    if (!ids.length) {
-      return res.json({ ok: true, week: week.week, points: 0, leagues: [] });
-    }
 
-    // A member whose Pro lapsed keeps scoring, but on the free ceiling: the
-    // league must not become a way around the step limit.
-    const pro = await isProAccount(id);
-    const scored = await scoreWeekFacts(
-      db,
-      uid,
-      body,
-      week,
-      today,
-      pro ? null : FREE_STEP_CAP
-    );
-    // Persist the merged step history before the rows, exactly like the public
-    // sync: a row that survives without its steps would score zero tomorrow.
-    await writeStepDays(db, uid, scored.stepLog);
-    const name = lb.publicName(
-      typeof body.name === 'string' ? body.name : ''
-    );
-    const avatar = lb.publicAvatar(body.avatar);
 
-    const leagues = [];
-    const alive = [];
-    for (const leagueId of ids) {
-      const league = await firestore.get(FRIEND_LEAGUE + '/' + leagueId);
-      if (!league) continue;
-      if (league.public === true && league.week !== week.week) continue;
-      const memberPath = FRIEND_LEAGUE + '/' + leagueId + '/members/' + uid;
-      const member = await firestore.get(memberPath);
-      if (!member) continue; // removed from the group: never write a row back
-      alive.push(leagueId);
-      await firestore.set(memberPath, { name, avatar }, { merge: true });
-      await firestore.set(
-        FRIEND_LEAGUE + '/' + leagueId + '/weeks/' + week.week +
-          '/entries/' + uid,
-        {
-          uid,
-          name,
-          avatar,
-          points: moderation?.resetWeek === week.week ? 0 : scored.weekPoints,
-          week: week.week,
-          updatedAt: new Date(),
-        }
-      );
-      leagues.push(await friendLeagueView(leagueId, league, week.week, uid));
-    }
-    if (alive.length !== ids.length) await saveFriendIndexIds(uid, alive);
-    try {
-      await reconcilePriorWeek(db, uid, body, week, today, pro, moderation,
-        (previous) => alive.map((leagueId) => db.collection(FRIEND_LEAGUE).doc(leagueId)
-          .collection('weeks').doc(previous.week).collection('entries').doc(uid)));
-    } catch (e) {
-      console.error('[friends] prior week refresh failed:', e && e.message);
-    }
 
-    res.json({
-      ok: true,
-      week: week.week,
-      points: moderation?.resetWeek === week.week ? 0 : scored.weekPoints,
-      dayPoints: scored.dayPoints,
-      leagues,
-    });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-// A profile edit is not a scoring round.
-//
-// Renaming or changing the picture used to call /leaderboard/sync AND
-// /friends/sync — two full passes that re-read a week of meals, habits, water
-// and weigh-ins to recompute points a label cannot move, and that wrote board
-// rows for an account which had never joined. This route writes only the fields
-// that changed, and only onto rows that ALREADY EXIST: an account with no board
-// and no league costs a single document read and writes nothing at all.
-//
-// The display name is de-duplicated exactly as the scoring sync does it, so a
-// rename cannot put two identical names on one board.
-app.post('/profile/publish', requireAuth, rateLimit('/profile/publish'), async (req, res) => {
-  try {
-    const uid = identityOf(req).uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'profile_unavailable' });
-    }
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    // Presence, not truthiness: an EMPTY avatar is a real edit that clears the
-    // picture, while an absent field means "leave it alone".
-    const hasAvatar = Object.prototype.hasOwnProperty.call(body, 'avatar');
-    const hasName =
-      typeof body.name === 'string' && body.name.trim().length > 0;
-    if (!hasAvatar && !hasName) {
-      return res.status(400).json({ error: 'nothing_to_update' });
-    }
-    const fields = {};
-    if (hasAvatar) fields.avatar = lb.publicAvatar(body.avatar);
 
-    const db = firestore.getDb();
-    const week = lb.isoWeek().week;
-
-    // ── Where this account is, if anywhere ─────────────────────────────────
-    const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
-    const stateKey = meta ? lb.stateKey(meta.stateKey) : null;
-    const districtKey = meta ? lb.slug(meta.districtKey || '') : '';
-    const onBoard =
-      !!meta && meta.joined === true && meta.week === week && stateKey && districtKey;
-    const scopes = onBoard ? lb.boardsFor(stateKey, districtKey) : [];
-
-    // ── Display name, unique on the board it lands on ──────────────────────
-    if (hasName) {
-      // The same check as the sync, narrowed to the one board a clash can
-      // happen on. A failed read publishes the plain name rather than failing
-      // the rename.
-      const name = onBoard
-        ? await claimName(db, week, scopes[2], uid, body.name)
-        : lb.publicName(body.name);
-      fields.name = name;
-      fields.nameKey = lb.nameKey(name);
-    }
-
-    const batch = db.batch();
-    let writes = 0;
-    let boards = 0;
-    let leagues = 0;
-
-    // ── Public board: this week's rows, where the account already has one ──
-    for (const scope of scopes) {
-      const ref = db
-        .collection('leaderboard')
-        .doc(week)
-        .collection('scopes')
-        .doc(scope)
-        .collection('entries')
-        .doc(uid);
-      const snap = await ref.get();
-      // Never create a row from a profile edit: that would be joining a board
-      // through the name or picture editor.
-      if (!snap.exists) continue;
-      batch.set(ref, { ...fields, updatedAt: new Date() }, { merge: true });
-      writes += 1;
-      boards += 1;
-    }
-
-    // ── Private leagues: membership and this week's league row ─────────────
-    for (const leagueId of await friendIndexIds(uid)) {
-      const members = db
-        .collection(FRIEND_LEAGUE)
-        .doc(leagueId)
-        .collection('members');
-      const memberSnap = await members.doc(uid).get();
-      if (memberSnap.exists) {
-        batch.set(members.doc(uid), fields, { merge: true });
-        writes += 1;
-        leagues += 1;
-      }
-      const rowRef = db
-        .collection(FRIEND_LEAGUE)
-        .doc(leagueId)
-        .collection('weeks')
-        .doc(week)
-        .collection('entries')
-        .doc(uid);
-      const rowSnap = await rowRef.get();
-      if (rowSnap.exists) {
-        batch.set(rowRef, fields, { merge: true });
-        writes += 1;
-      }
-    }
-
-    if (writes) await batch.commit();
-    // Keep the meta copy in step even when there is no row yet, so the next
-    // scoring sync does not write the old label or picture back over this one.
-    if (meta && meta.joined === true) {
-      await firestore.set(
-        LEADERBOARD_META + '/' + uid,
-        fields,
-        { merge: true }
-      );
-    }
-    // `name` only when a name was published, so an avatar-only push answers
-    // exactly what it did before (and never sends an undefined field).
-    const out = { ok: true, boards, leagues };
-    if (fields.name) out.name = fields.name;
-    return res.json(out);
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
-
-app.post('/friends/leave', requireAuth, rateLimit('/friends/leave'), async (req, res) => {
-  try {
-    const uid = identityOf(req).uid;
-    if (!uid) return res.status(400).json({ error: 'identity_required' });
-    if (!firestore.isEnabled()) {
-      return res.status(503).json({ error: 'friends_unavailable' });
-    }
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const leagueId = typeof body.leagueId === 'string' ? body.leagueId : '';
-    if (!/^(?:[a-f0-9]{8,32}|open_[a-f0-9]{24})$/.test(leagueId)) {
-      return res.status(400).json({ error: 'invalid_league' });
-    }
-
-    const ids = await friendIndexIds(uid);
-    if (!ids.includes(leagueId)) {
-      return res.status(404).json({ error: 'not_a_member' });
-    }
-    const db = firestore.getDb();
-    await db.collection(FRIEND_LEAGUE).doc(leagueId).collection('weeks')
-      .doc(lb.isoWeek().week).collection('entries').doc(uid).delete();
-    await removeFriendMembership(leagueId, uid);
-    await saveFriendIndexIds(uid, ids.filter((v) => v !== leagueId));
-    const remainingLeague = await firestore.get(FRIEND_LEAGUE + '/' + leagueId);
-    if (!remainingLeague) return res.json({ ok: true, deleted: true });
-    res.json({ ok: true, deleted: false });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
 // ─── Leaderboard cleanup (cron) ─────────────────────────────────────────────
 // Weekly boards are disposable: a row is a name and a number for one week. This
@@ -3877,8 +2232,8 @@ async function leaderboardGc(req, res) {
   }
 }
 
-app.post('/cron/leaderboard-gc', leaderboardGc);
-app.get('/cron/leaderboard-gc', leaderboardGc);
+
+
 
 // ─── Habits & Water Log ─────────────────────────────────────────────────────
 // REMOVED: POST /habits/sync and GET /habits/list/:phone (audit).
@@ -3898,37 +2253,9 @@ registerPaymentRoutes(app, {
   introUsedFor, dbAvailable, dbq, sendFailure, proUntilActive,
 });
 
-// Everything the app needs to show the free-scan allowance: the server is
-// the authority, the app's local counter is only a display estimate.
-// `scans_limit`/`scans_remaining` are null for Pro/admin (no limit), and
-// `reset_at` is the next IST midnight (the daily reset) as a UTC ISO string.
-app.get('/me/entitlements', requireAuth, async (req, res) => {
-  try {
-    const id = identityOf(req);
-    if (!id.identifier && !id.uid) return res.status(400).json({ error: 'Identity required' });
-    res.json(await entitlementsFor(id));
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
-// --- Subscription verification (Firestore first, Postgres fallback) ------
-// Compatibility status for older clients. New free trials are disabled; this
-// endpoint always reports inactive unless the signed-in account is admin.
-app.get('/trial/status', requireAuth, async (req, res) => {
-  try {
-    // FREE TRIALS ARE REMOVED — for existing and new users alike. The endpoint
-    // still answers so older installed app versions receive a clean "no
-    // trial" answer and drop their stored countdown (the server's no-trial
-    // verdict is authoritative) instead of erroring on the removed grant.
-    // The owner/admin account is the only always-free Pro tier.
-    const id = identityOf(req);
-    if (isAdminUser(id)) return res.json({ admin: true, active: false, daysLeft: 0 });
-    res.json({ active: false, expired: false, daysLeft: 0 });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
+
+
 
 // In-app self-service account deletion.
 //
@@ -3953,392 +2280,7 @@ async function deleteEveryMatching(db, query) {
   return docs.length;
 }
 
-app.post('/account/delete', requireAuth, async (req, res) => {
-  try {
-    // You can only delete the account you are signed in as.
-    const id = identityOf(req);
-    const phone = id.phone || id.identifier;
-    const email = id.email;
-    const identifier = phone || email;
-    if (!identifier) return res.status(400).json({ error: 'Identity required' });
-    if (isAdminUser(id)) return res.status(403).json({ error: 'Admin account cannot be deleted' });
 
-    // 1) Resolve the uid before anything is wiped: it is the key for the
-    //    Firestore documents removed in step 4.
-    //
-    //    Nothing about the old free trial is captured any more. The trial is
-    //    gone, nothing reads its marker, and "when this person started a trial
-    //    that no longer exists" is not something worth remembering about a
-    //    deleted account.
-    const fUid = id.uid || await firestore.resolveUid(identifier);
-      // Keep the purchase-token index until Google confirms cancellation.
-      if (fUid && firestore.isEnabled()) {
-        try { await playBilling.cancelForDeletion(fUid); }
-        catch (err) {
-          console.error('[account/delete] Play cancellation failed:', err.message);
-          return res.status(503).json({ error: 'play_cancellation_failed',
-            message: 'Could not stop Google Play renewal. Manage your subscription in Google Play and retry.' });
-        }
-      }
-
-
-      // 2) Write the tombstone. It holds NO email, phone or name — only an HMAC
-    //    fingerprint of the identifier, which is enough to answer "has this
-    //    identity spent the ₹1 month?" and useless for anything else. See
-    //    tombstoneFingerprint() for why, and for the retention window.
-    const fingerprint = tombstoneFingerprint(identifier);
-    // Without a real key a fingerprint enforces nothing (anyone with the
-    // source can reproduce the development key), and writing one also deletes
-    // the legacy cleartext document — the only remaining evidence that this
-    // account deleted. So a run using the development key leaves the tombstone
-    // store completely alone, and says why.
-    const tombstonesEnforce = Boolean(TOMBSTONE_SECRET);
-    if (!tombstonesEnforce && (firestore.isEnabled() || dbAvailable)) {
-      console.error(
-        "tombstone NOT written: TOMBSTONE_SECRET is unset, so the fingerprint would " +
-          "use the insecure development key and enforce nothing. Set TOMBSTONE_SECRET " +
-          "to the production value, or do not point this run at a real database."
-      );
-    }
-    if (tombstonesEnforce && firestore.isEnabled()) {
-      await firestore.set('deletedAccounts/' + fingerprint, {
-        deleted_at: new Date().toISOString(),
-      });
-      // Remove the old raw-identifier document written by earlier builds: it
-      // carries the email in cleartext and nothing reads that id any more.
-      try {
-        await firestore.del(
-          'deletedAccounts/' + String(identifier).toLowerCase()
-        );
-      } catch (_) {}
-      // Storage limitation, Firestore half. This matters more than the SQL copy
-      // below: production runs without DATABASE_URL (the startup log says
-      // "running without Postgres"), so the SQL purge never executes there and
-      // the policy's "deleted automatically after 24 months" would be a promise
-      // no code keeps. Expired fingerprints are removed here, on the next
-      // deletion, whichever store the deployment actually uses.
-      try {
-        const db = firestore.getDb();
-        const cutoff = new Date(
-          Date.now() - TOMBSTONE_RETENTION_MONTHS * 30.44 * 24 * 3600 * 1000
-        ).toISOString();
-        const snap = await db
-          .collection('deletedAccounts')
-          .where('deleted_at', '<', cutoff)
-          .get();
-        const expired = (snap && snap.docs) || [];
-        // Firestore commits cap at 500 operations, so a busy year's worth of
-        // expired records cannot go in one batch. 400 leaves room to spare.
-        for (let i = 0; i < expired.length; i += 400) {
-          const batch = db.batch();
-          expired.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
-          await batch.commit();
-        }
-      } catch (e) {
-        // A purge that fails silently is a retention promise nobody can see
-        // breaking. The deletion itself still succeeds — this must never turn
-        // into a failed account deletion — but it has to be in the logs.
-        console.error(
-          'tombstone purge failed (Firestore):',
-          e && e.message ? e.message : e
-        );
-      }
-    }
-    if (tombstonesEnforce && dbAvailable) {
-      try {
-        await dbq(
-          `INSERT INTO deleted_accounts (identifier) VALUES ($1)
-           ON CONFLICT (identifier) DO UPDATE SET deleted_at = NOW()`,
-          [fingerprint]
-        );
-        // Storage limitation, enforced by the write that creates the rows:
-        // fingerprints older than the retention window go on the next deletion.
-        await dbq(
-          `DELETE FROM deleted_accounts
-           WHERE deleted_at < NOW() - ($1 || ' months')::interval`,
-          [String(TOMBSTONE_RETENTION_MONTHS)]
-        );
-      } catch (e) {
-        // Same rule as the Firestore half: never fail the deletion, always
-        // leave a trace that the purge did not run.
-        console.error(
-          'tombstone purge failed (Postgres):',
-          e && e.message ? e.message : e
-        );
-      }
-    }
-
-    // 3) Wipe personal data — Postgres.
-    if (dbAvailable) {
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        await client.query('DELETE FROM meals WHERE phone = $1', [identifier]);
-        await client.query('DELETE FROM habit_data WHERE phone = $1', [identifier]);
-        await client.query('DELETE FROM subscriptions WHERE phone = $1', [identifier]);
-        await client.query('DELETE FROM payments WHERE phone = $1', [identifier]);
-        await client.query('DELETE FROM users WHERE phone = $1 OR email = $1', [identifier]);
-        await client.query('COMMIT');
-      } catch (e) {
-        try { await client.query('ROLLBACK'); } catch (_) {}
-        throw e;
-      } finally {
-        client.release();
-      }
-    }
-
-    // 4) Wipe personal data — Firestore. Every step is CHECKED now. This used
-    //    to delete the account's meals in ONE unbounded batch (Firestore caps a
-    //    commit at 500 writes), swallow every failure, skip the `mealPhotos`
-    //    collection the privacy policy promises to delete, and answer
-    //    {ok:true} regardless — so a large account or a transient Firestore
-    //    error left data behind while the app said the account was gone.
-    const failures = [];
-    let authDeleted = false;
-    if (fUid && firestore.isEnabled()) {
-      const db = firestore.getDb();
-      const note = (what, e) => {
-        const detail = e && e.message ? e.message : String(e || 'failed');
-        console.error('[account/delete] ' + what + ':', detail);
-        failures.push(what);
-      };
-
-      // 4a) Stop the billing FIRST. A deleted account whose Razorpay mandate is
-      //     still live keeps being auto-charged for a subscription it can no
-      //     longer see, let alone cancel.
-      let subs = [];
-      try {
-        const snap = await db
-          .collection('subscriptions')
-          .where('uid', '==', fUid)
-          .get();
-        subs = snap.docs;
-      } catch (e) {
-        note('subscription lookup', e);
-      }
-      for (const doc of subs) {
-        const subId = doc.id;
-        const status = String((doc.data() || {}).status || '').toLowerCase();
-        if (['cancelled', 'completed', 'expired', 'halted'].includes(status)) {
-          continue;
-        }
-        if (!razorpay) {
-          note('subscription ' + subId + ' not cancelled (Razorpay not configured)');
-          continue;
-        }
-        try {
-          // false = cancel now rather than at the end of the cycle: this is an
-          // account deletion, and a final charge after it would be
-          // unexplainable to the user who asked to be deleted.
-          await razorpay.subscriptions.cancel(subId, false);
-        } catch (e) {
-          // A mandate that is already gone answers 400. Re-read before treating
-          // it as a failure, so retrying the deletion is not blocked forever.
-          let alreadyGone = false;
-          try {
-            const live = await razorpay.subscriptions.fetch(subId);
-            alreadyGone = ['cancelled', 'completed', 'expired', 'halted'].includes(
-              String((live && live.status) || '').toLowerCase()
-            );
-          } catch (_) {}
-          if (!alreadyGone) note('subscription ' + subId + ' not cancelled', e);
-        }
-      }
-
-      // Remove server-only Play indexes after cancellation.
-      if (fUid && firestore.isEnabled()) {
-        try {
-          await db.collection('playAccountIds').doc(crypto.createHash('sha256').update(fUid).digest('hex')).delete();
-          const tokens = await db.collection('playPurchaseTokens').where('uid', '==', fUid).get();
-          for (let i = 0; i < tokens.docs.length; i += 400) {
-            const batch = db.batch();
-            for (const doc of tokens.docs.slice(i, i + 400)) batch.delete(doc.ref);
-            await batch.commit();
-          }
-        } catch (e) { note('Play index cleanup', e); }
-      }
-
-      // 4b) Account-owned collections, in bounded batches.
-      const owned = [
-        ['meals', () => db.collection('meals').where('uid', '==', fUid)],
-        ['mealPhotos', () => db.collection('mealPhotos').where('uid', '==', fUid)],
-        ['payments', () => db.collection('payments').where('uid', '==', fUid)],
-        ['Play order revenue', () => db.collection('playOrderRevenue').where('uid', '==', fUid)],
-        ['referrals', () => db.collection('referrals').where('uid', '==', fUid)],
-      ];
-      for (const [label, query] of owned) {
-        try {
-          await deleteEveryMatching(db, query());
-        } catch (e) {
-          note(label + ' not fully deleted', e);
-        }
-      }
-      // Leaderboard entries carry the display name, so they are personal data
-      // too. The collection-group query needs an index; a failure is recorded
-      // rather than fatal, and the retry can finish it.
-      // Board rows are ephemeral (weekly reset, name + points only), so a
-      // missing collection-group index is logged rather than turning every
-      // deletion into a "failed" state the user cannot act on.
-      try {
-        await deleteEveryMatching(
-          db,
-          db.collectionGroup('entries').where('uid', '==', fUid)
-        );
-      } catch (e) {
-        note('leaderboard entries not cleared', e);
-      }
-      // Private-league membership: the league index, the member document
-      // (display name) and this week's rows. The collection-group delete above
-      // clears every `entries` row, but a `members` document is keyed by uid
-      // and carries the name, so it is not covered by that query.
-      let friendCleanupOk = true;
-      try {
-        const indexDoc = await db.collection(FRIEND_INDEX).doc(fUid).get();
-        const leagueIds =
-          indexDoc.exists && Array.isArray(indexDoc.data().ids)
-            ? [
-                ...new Set(
-                  indexDoc.data().ids.filter((v) => typeof v === 'string')
-                ),
-              ].slice(0, 20)
-            : [];
-        for (const leagueId of leagueIds) {
-          try {
-            await removeFriendMembership(leagueId, fUid);
-          } catch (e) {
-            friendCleanupOk = false;
-            note('friend league membership ' + leagueId, e);
-          }
-        }
-      } catch (e) {
-        friendCleanupOk = false;
-        note('friend league memberships', e);
-      }
-      // Two-way sync adds a tombstone tree for deleted meals and year-sized
-      // water-history documents below habitData/{uid}. Delete those child
-      // records before removing account data, or nested personal data survives.
-      for (const [label, root, child] of [
-        ['meal deletion markers', db.collection('mealTombstones').doc(fUid), 'meals'],
-        ['habit data and water history', db.collection('habitData').doc(fUid), 'waterHistory'],
-      ]) {
-        try {
-          if (typeof db.recursiveDelete === 'function') {
-            await db.recursiveDelete(root);
-          } else {
-            const documents = await root.collection(child).get();
-            for (let i = 0; i < documents.docs.length; i += 400) {
-              const batch = db.batch();
-              documents.docs.slice(i, i + 400).forEach((doc) => batch.delete(doc.ref));
-              await batch.commit();
-            }
-            await root.delete();
-          }
-        } catch (e) {
-          note(label + ' not fully deleted', e);
-        }
-      }
-      // Single documents. The safe helpers return false on failure instead of
-      // throwing, so every result is checked.
-      // `leaderboardMeta` holds the display name, area and join state;
-      // `stepLog` is the account's walking history; `scanLog` is the per-day
-      // scan counts the score is paid against. All three are personal data and
-      // none is inside an `entries` collection, so all three have to go here.
-      for (const col of [
-        'dietProfiles',
-        'recentFoods',
-        'userPreferences',
-        'analytics',
-        'recipes',
-        'leaderboardMeta',
-        'stepLog',
-        'scanLog',
-        'playSubscriptions',
-        'textLogUsage',
-        'aiDailyUsage',
-        'friendIndex',
-        'userIndex',
-        'users',
-      ]) {
-        if (col === 'friendIndex' && !friendCleanupOk) continue;
-        const docId = col === 'userIndex' ? identifier : fUid;
-        const ok = await firestore.del(col + '/' + docId);
-        if (!ok) note(col + '/' + docId + ' not deleted');
-      }
-      // The Play account index is keyed by a hash of the Firebase UID.
-      const playAccountKey = crypto.createHash('sha256').update(fUid).digest('hex');
-      if (!await firestore.del('playAccountIds/' + playAccountKey)) {
-        note('playAccountIds not deleted');
-      }
-      // Remove stored Play tokens and contributed records for this account.
-      for (const [collection, field] of [['playPurchaseTokens', 'uid'], ['foodSubmissions', 'submittedBy']]) {
-        try {
-          const docs = await db.collection(collection).where(field, '==', fUid).get();
-          for (let i = 0; i < docs.size; i += 400) {
-            const batch = db.batch();
-            docs.docs.slice(i, i + 400).forEach((doc) => batch.delete(doc.ref));
-            await batch.commit();
-          }
-        } catch (e) { note(collection + ' not fully deleted', e); }
-      }
-      // The subscription and payment records themselves, after the mandate is
-      // dead — never before, or the cancellation would have nothing to look up.
-      for (const doc of subs) {
-        const ok = await firestore.del('subscriptions/' + doc.id);
-        if (!ok) note('subscriptions/' + doc.id + ' not deleted');
-      }
-    }
-
-    // 5) The sign-in identity itself. When the device's own delete() failed
-    //    (Firebase requires a recent login) the app used to sign out anyway,
-    //    leaving a usable Firebase account behind a screen that said the
-    //    account was gone. The Admin SDK needs no fresh login.
-    // Keep the identity usable for a retry until every cleanup step succeeds.
-    // Deleting it first would make the remaining personal data unreachable.
-    if (fUid && failures.length === 0) {
-      const admin = firestore.getAdmin ? firestore.getAdmin() : null;
-      if (!admin) {
-        // Unreachable for a real request: requireAuth verifies tokens WITH the
-        // Admin SDK, so no authenticated call arrives without it. Logged so a
-        // misconfigured deployment is visible instead of silent.
-        console.error('[account/delete] auth not deleted: Firebase Admin unavailable');
-        failures.push('auth account not deleted');
-      } else {
-        try {
-          await admin.auth().deleteUser(fUid);
-          authDeleted = true;
-        } catch (e) {
-          if (e && e.code === 'auth/user-not-found') {
-            authDeleted = true; // already gone — the desired end state
-          } else {
-            console.error(
-              '[account/delete] auth deleteUser:',
-              e && e.message ? e.message : e
-            );
-            failures.push('auth account not deleted');
-          }
-        }
-      }
-    }
-
-    if (failures.length) {
-      // 202, not 200: most of the account is gone (its sign-in may already be),
-      // but the app must not claim a clean deletion. "Partly deleted" is a
-      // retryable state — neither success nor "nothing happened".
-      return res.status(202).json({
-        ok: false,
-        incomplete: true,
-        auth_deleted: authDeleted,
-        error: 'account_deletion_incomplete',
-        message:
-          'Some account data could not be deleted yet. Retry from Settings, or email macrosnap7@gmail.com and we will finish it.',
-      });
-    }
-
-    res.json({ ok: true, auth_deleted: authDeleted });
-  } catch (e) {
-    return sendFailure(req, res, e);
-  }
-});
 
 require('./chat_routes').registerChatRoutes(app, {
   requireAuth, rateLimit, identityOf, entitlementsFor, reserveFeature,
@@ -4347,7 +2289,147 @@ require('./chat_routes').registerChatRoutes(app, {
 });
 require('./subscription_status').registerSubscriptionStatus(app, {
   requireAuth, identityOf, isAdminUser, playBilling, firestore,
-  proUntilActive, dbq, sendFailure,
+  proUntilActive, dbq, dbAvailable, sendFailure,
+});
+
+require('./routes/scan_routes').registerScanRoutes(app, {
+  correctionReceipts: require('./scan_correction_receipts').createScanCorrectionReceipts(firestore),
+  MAX_DISHES,
+  SCAN_LIMIT_DAILY,
+  clampRange,
+  cleanSuitableFor,
+  cleanText,
+  dishGramsFrom,
+  entitlementsFor,
+  geminiGenerate,
+  identityOf,
+  macrosFrom,
+  normalizeIngredients,
+  parseScanCorrection,
+  parseScanResponse,
+  prepareImage,
+  rateLimit,
+  recordScan,
+  releaseScan,
+  requireAuth,
+  reserveScan,
+  scanRequest,
+  sendFailure,
+  takeRefundBudget,
+  totalGramsFrom,
+  upload,
+  verifyScanCorrection
+});
+require('./routes/diet_routes').registerDietRoutes(app, {
+  DIET_DAILY_LIMIT,
+  NON_VEGAN_RE,
+  NON_VEG_RE,
+  SafeError,
+  dietCheckText,
+  dietPlanPrompt,
+  entitlementsFor,
+  firestore,
+  geminiGenerate,
+  identityOf,
+  rateLimit,
+  refundDailyAi,
+  requireAuth,
+  reserveFeature,
+  sendFailure
+});
+require('./routes/account_routes').registerAccountRoutes(app, {
+  FRIEND_INDEX,
+  LEADERBOARD_META,
+  TOMBSTONE_RETENTION_MONTHS,
+  TOMBSTONE_SECRET,
+  crypto,
+  dbAvailable,
+  dbq,
+  deleteEveryMatching,
+  entitlementsFor,
+  firestore,
+  getOrCreateReferralCode,
+  identityOf,
+  isAdminUser,
+  playBilling,
+  pool,
+  rateLimit,
+  razorpay,
+  removeFriendMembership,
+  requireAuth,
+  sendFailure,
+  tombstoneFingerprint,
+  trustedIdentifier
+});
+require('./routes/meals_routes').registerMealsRoutes(app, {
+  MEAL_ID_RE,
+  PHOTO_DOC_MAX_BYTES,
+  dbAvailable,
+  dbq,
+  entitlementsFor,
+  firestore,
+  identityOf,
+  ownedMeal,
+  photoDocId,
+  pool,
+  rateLimit,
+  requireAuth,
+  sendFailure,
+  sharp,
+  upload
+});
+require('./routes/leaderboard_routes').registerLeaderboardRoutes(app, {
+  FREE_STEP_CAP,
+  LEADERBOARD_META,
+  MAX_MOVES_PER_WEEK,
+  claimName,
+  commitOps,
+  firestore,
+  identityOf,
+  isProAccount,
+  lb,
+  leaderboardGc,
+  normalizeDayMap,
+  rateLimit,
+  readStepDays,
+  reconcilePriorWeek,
+  requireAuth,
+  scoreWeekFacts,
+  sendFailure,
+  writeStepDays
+});
+require('./routes/friends_routes').registerFriendsRoutes(app, {
+  FREE_STEP_CAP,
+  FRIEND_CODES,
+  FRIEND_INDEX,
+  FRIEND_LEAGUE,
+  FRIEND_MAX_LEAGUES,
+  FRIEND_MAX_MEMBERS,
+  INVITE_EVENTS,
+  LEADERBOARD_META,
+  OPEN_SQUAD_PREFIX,
+  claimName,
+  cleanLeagueName,
+  crypto,
+  firestore,
+  friendCode,
+  friendIndexIds,
+  friendLeagueView,
+  friendMembers,
+  identityOf,
+  isLeaderboardSuspended,
+  isProAccount,
+  lb,
+  listFriendLeagues,
+  normalizeFriendCode,
+  rateLimit,
+  reconcilePriorWeek,
+  removeFriendMembership,
+  requireAuth,
+  saveFriendIndexIds,
+  scoreWeekFacts,
+  sendFailure,
+  writeStepDays
 });
 
 // Vercel (serverless) imports this module as the request handler; local /

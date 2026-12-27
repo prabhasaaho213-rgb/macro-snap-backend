@@ -9,10 +9,14 @@ const server = require('../server');
 
 test('every registered rate-limit route has a positive cap', () => {
   const root = path.join(__dirname, '..');
-  const files = fs.readdirSync(root).filter(name => name.endsWith('.js'));
+  // Route modules are registered by server.js as well as the entry point.
+  const files = [root, path.join(root, 'routes')].flatMap(directory =>
+    fs.readdirSync(directory).filter(name => name.endsWith('.js'))
+      .map(name => path.join(directory, name))
+  );
   const routes = new Set();
   for (const file of files) {
-    const source = fs.readFileSync(path.join(root, file), 'utf8');
+    const source = fs.readFileSync(file, 'utf8');
     for (const match of source.matchAll(/rateLimit\('([^']+)'\)/g)) routes.add(match[1]);
   }
   assert.ok(routes.size > 10, 'route search found too few guards');

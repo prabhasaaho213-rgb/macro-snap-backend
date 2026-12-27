@@ -4,6 +4,17 @@ const { entitlement, accountId, createPlayBilling } = require('../play_billing')
 
 const now = Date.parse('2026-12-20T00:00:00Z');
 const uid = 'test-user';
+
+test('an expired cached period cannot prove a subscription is free during a Play outage', async () => {
+  const billing = createPlayBilling({
+    isEnabled: () => true,
+    getDb: () => ({ collection: () => ({ doc: () => ({ get: async () => ({
+      exists: true,
+      data: () => ({ token: 'valid-test-token', active: true, until: '2000-01-01T00:00:00Z', checkedAt: 0 }),
+    }) }) }) }),
+  }, async () => { throw Error('offline'); });
+  await assert.rejects(billing.status(uid), /offline/);
+});
 function purchase(state, expiry = '2027-01-20T00:00:00Z') {
   return {
     externalAccountIdentifiers: { obfuscatedExternalAccountId: accountId(uid) },

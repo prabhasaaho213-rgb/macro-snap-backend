@@ -2,7 +2,7 @@
 
 const alerts = require('./admin_alerts');
 const lb = require('./leaderboard');
-const { playInstallTotals } = require('./play_install_reports');
+const { playInstallTotalsQuick } = require('./play_install_reports');
 const androidAppId = '1:562037381:android:1b2ad3ac42dc3c3a145fec';
 
 const activeDays = 30;
@@ -73,7 +73,7 @@ async function dashboardSnapshot(firestore, proUntilActive, now = Date.now()) {
     db.collection('payments').where('status', '==', 'approved')
       .select('amount', 'currency', 'transactionRef', 'createdAt').get(),
     db.collection('subscriptions').select('uid', 'identifier', 'phone', 'status', 'createdAt', 'updatedAt').get(),
-    playInstallTotals(now),
+    playInstallTotalsQuick(now),
     db.collection('playOrderRevenue').select('currency', 'amountMinor', 'minorDigits', 'createdAt').get(),
   ]);
   const periods = Object.fromEntries(Object.keys(reportMonths).map((period) =>
