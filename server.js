@@ -1833,10 +1833,10 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
   return { dayPoints, weekPoints, stepLog };
 }
 
-// Reconcile late Sunday logs on Monday/Tuesday. Only update rows that already
+// Reconcile late Sunday logs during the following week. Only update rows that already
 // exist, so this cannot rejoin a board or recreate a removed membership.
 async function reconcilePriorWeek(db, uid, body, week, today, pro, moderation, refsFor) {
-  if (today > lb.addDays(week.dates[0], 1)) return;
+  if (today < week.dates[0]) return;
   const previous = lb.isoWeek(Date.now() - 7 * 86400000);
   const refs = refsFor(previous);
   const snapshots = await Promise.all(refs.map((ref) => ref.get()));
@@ -1848,7 +1848,13 @@ async function reconcilePriorWeek(db, uid, body, week, today, pro, moderation, r
   const points = moderation?.resetWeek === previous.week ? 0 : scored.weekPoints;
   await Promise.all(existing.map((ref) => db.runTransaction(async (tx) => {
     const current = await tx.get(ref);
-    if (current.exists) tx.set(ref, { points, updatedAt: new Date() }, { merge: true });
+    // A late sync can omit client-only facts from the closed week. Keep the
+    // already awarded score unless an explicit moderation reset applies.
+    if (current.exists) {
+      const prior = Number(current.data()?.points) || 0;
+      const finalPoints = moderation?.resetWeek === previous.week ? 0 : Math.max(prior, points);
+      tx.set(ref, { points: finalPoints, updatedAt: new Date() }, { merge: true });
+    }
   })));
 }
 
@@ -2493,6 +2499,7 @@ module.exports._prepareImage = prepareImage;
 // Test seam: the shared week scorer (step ceiling behaviour is unit-tested
 // without needing the clock to cooperate).
 module.exports._scoreWeekFacts = scoreWeekFacts;
+module.exports._reconcilePriorWeek = reconcilePriorWeek;
 // Test hook: the deletion tombstone's fingerprint and retention window. The
 // retained record must not be a readable identifier, and that is worth a test
 // rather than a comment (test/tombstone.test.js).

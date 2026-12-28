@@ -120,11 +120,9 @@ function registerLeaderboardRoutes(app, {
         }
 
         // ── Where this account competes, with the 3-moves-a-week limit ──────
-        let meta = null;
-        try {
-          const doc = await db.collection(LEADERBOARD_META).doc(uid).get();
-          meta = (doc.exists ? doc.data() : null) || null;
-        } catch (_) {}
+        // A failed metadata read must not reset the move limit or leave old rows.
+        const metaDoc = await db.collection(LEADERBOARD_META).doc(uid).get();
+        const meta = (metaDoc.exists ? metaDoc.data() : null) || null;
         let moves = Number(meta && meta.week === week.week ? meta.moves : 0) || 0;
         let finalState = state;
         let finalDistrict = district;
@@ -141,7 +139,8 @@ function registerLeaderboardRoutes(app, {
           finalState = lb.stateKey(meta.stateKey) || state;
           finalDistrict = lb.slug(meta.districtKey || '') || district;
           locationLocked = true;
-        } else if (meta && !sameArea) {
+        } else if (meta && meta.week === week.week && !sameArea) {
+          // A new week starts at zero moves, even when the area changed.
           moves = Math.min(moves + 1, MAX_MOVES_PER_WEEK);
         }
 
@@ -151,8 +150,8 @@ function registerLeaderboardRoutes(app, {
         // tier's step ceiling is enforced server-side too: a modified client
         // must not be able to buy the whole 100 movement points.
         const pro = await isProAccount(id);
-        // A final Sunday log can arrive after the week rolls over. Refresh
-        // existing prior-week rows during the first two days of the new week.
+        // A final Sunday log can arrive late. Refresh existing prior-week
+        // rows on subsequent syncs without recreating a departed membership.
         try {
           await reconcilePriorWeek(db, uid, body, week, today, pro, moderation,
             (previous) => scopes.map((scope) => db.collection('leaderboard')
@@ -249,21 +248,22 @@ function registerLeaderboardRoutes(app, {
             }
           }
         }
-        await commitOps(db, ops);
-
-        const metaSet = await firestore.set(LEADERBOARD_META + '/' + uid, {
-          week: week.week,
-          stateKey: finalState,
-          districtKey: finalDistrict,
-          moves,
-          name,
-          avatar,
-          joined: true,
-          updatedAt: new Date(),
+        // Keep the area pointer and board changes in the same batch. Otherwise
+        // a failed metadata write can strand a row in an untracked district.
+        ops.push({
+          ref: db.collection(LEADERBOARD_META).doc(uid),
+          data: {
+            week: week.week,
+            stateKey: finalState,
+            districtKey: finalDistrict,
+            moves,
+            name,
+            avatar,
+            joined: true,
+            updatedAt: new Date(),
+          },
         });
-        if (!metaSet) {
-          console.error('[leaderboard/sync] meta write failed for', uid);
-        }
+        await commitOps(db, ops);
 
         res.json({
           ok: true,
@@ -360,7 +360,8 @@ function registerLeaderboardRoutes(app, {
       }
       const db = firestore.getDb();
       const week = lb.isoWeek().week;
-      const meta = await firestore.get(LEADERBOARD_META + '/' + uid);
+      const metaDoc = await db.collection(LEADERBOARD_META).doc(uid).get();
+      const meta = (metaDoc.exists ? metaDoc.data() : null) || null;
       const state = meta ? lb.stateKey(meta.stateKey) : null;
       const district = meta ? lb.slug(meta.districtKey || '') : '';
 
@@ -411,6 +412,17 @@ function registerLeaderboardRoutes(app, {
           return res.status(503).json({ error: 'leaderboard_unavailable' });
         }
       }
+      // Mark membership as left in the same batch that removes its rows.
+      ops.push({
+        ref: db.collection(LEADERBOARD_META).doc(uid),
+        data: {
+          ...(meta || {}),
+          joined: false,
+          moves: meta?.week === week ? (Number(meta.moves) || 0) : 0,
+          week,
+          updatedAt: new Date(),
+        },
+      });
       try {
         await commitOps(db, ops);
       } catch (e) {
@@ -420,17 +432,6 @@ function registerLeaderboardRoutes(app, {
         );
         return res.status(503).json({ error: 'leaderboard_unavailable' });
       }
-      // Keep the meta document, marked as left. Deleting it (what this used to
-      // do) threw away the only server-side memory of the join, so a reinstall
-      // could not tell "never joined" from "joined and left" and asked the user
-      // to join again with an account that was already on the board.
-      await firestore.set(LEADERBOARD_META + '/' + uid, {
-        ...(meta || {}),
-        joined: false,
-        moves: meta?.week === week ? (Number(meta.moves) || 0) : 0,
-        week,
-        updatedAt: new Date(),
-      });
       res.json({ ok: true, joined: false });
     } catch (e) {
       return sendFailure(req, res, e);
