@@ -1,7 +1,8 @@
 'use strict';
+const { buildLocalPlan } = require('../local_diet_planner');
 
 function registerDietRoutes(app, {
-  DIET_DAILY_LIMIT,
+  DIET_MONTHLY_LIMIT,
   NON_VEGAN_RE,
   NON_VEG_RE,
   SafeError,
@@ -12,10 +13,11 @@ function registerDietRoutes(app, {
   geminiGenerate,
   identityOf,
   rateLimit,
-  refundDailyAi,
+  refundMonthlyAi,
   requireAuth,
   reserveFeature,
-  sendFailure
+  sendFailure,
+  trackLocalUsage
 }) {
   app.post('/generate-diet-plan', requireAuth, rateLimit('/generate-diet-plan'), async (req, res) => {
     let reservation;
@@ -55,7 +57,7 @@ function registerDietRoutes(app, {
         });
       }
 
-      reservation = await reserveFeature(req, res, 'diet', DIET_DAILY_LIMIT);
+      reservation = await reserveFeature(req, res, 'diet', DIET_MONTHLY_LIMIT);
       if (!reservation) return;
 
       const sex = gender === 'female' ? 'female' : 'male';
@@ -102,13 +104,22 @@ function registerDietRoutes(app, {
       // meat to someone who never opted in is the worse failure mode.
       const wantsVegan = diet === 'vegan';
       const wantsVeg = wantsVegan || !String(diet ?? 'vegetarian').toLowerCase().includes('non');
+      const localPlan = buildLocalPlan({
+        wantsVeg, wantsVegan, calTarget, proteinTarget, carbTarget, fatTarget,
+      });
+      if (localPlan) {
+        if (trackLocalUsage) await trackLocalUsage('diet');
+        return res.json({ bmi: bmi.toFixed(1), bmr: Math.round(bmr), tdee: Math.round(tdee),
+          targetCalories: Math.round(calTarget), targetProtein: proteinTarget.toFixed(0),
+          targetCarbs: carbTarget.toFixed(0), targetFats: fatTarget.toFixed(0), plan: localPlan });
+      }
       const prompt = dietPlanPrompt({
         wantsVeg, wantsVegan, sex, a, w, h, bmi, safeGoal, activityKey, tdee, calTarget,
         proteinTarget, carbTarget, fatTarget,
       });
 
       const callGemini = async (p) => {
-        const resp = await geminiGenerate({ contents: [{ parts: [{ text: p }] }] }, 'diet');
+        const resp = await geminiGenerate({ contents: [{ parts: [{ text: p }] }] }, 'diet', identityOf(req).uid);
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
         const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
@@ -142,7 +153,7 @@ function registerDietRoutes(app, {
 
       res.json({ bmi: bmi.toFixed(1), bmr: Math.round(bmr), tdee: Math.round(tdee), targetCalories: Math.round(calTarget), targetProtein: proteinTarget.toFixed(0), targetCarbs: carbTarget.toFixed(0), targetFats: fatTarget.toFixed(0), plan });
     } catch (e) {
-      if (reservation) await refundDailyAi({ firestore, reservation });
+      if (reservation) await refundMonthlyAi({ firestore, reservation });
       return sendFailure(req, res, e);
     }
   });

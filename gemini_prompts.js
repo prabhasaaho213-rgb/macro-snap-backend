@@ -1,9 +1,10 @@
 'use strict';
+const { referenceNames } = require('./food_reference');
 
 const SCAN_PROMPT = [
   'Identify each visible food item by its actual English name, from any cuisine. Do not substitute another dish. Use Unknown and low confidence when food cannot be identified.',
   'Describe the portion and estimate its edible weight from the visible size and count. For scale, one egg is about 55 g, one small roti 40 g, one banana 105 g, and one small bowl of dal 150 g. The total is the sum of visible portions.',
-  'Report standard nutrients per 100 g independently of the estimated portion.',
+  'Report standard nutrients per 100 g independently of the estimated portion unless the reference instructions below apply.',
   'List up to eight visible ingredients per dish. Give a single food one ingredient and use an empty list when the components cannot be distinguished. Ingredient weights should roughly sum to the portion. Score ingredients from 0 to 5, rewarding protein, fibre and vegetables, and penalizing added sugar, deep frying and very high fat.',
 ].join(' ');
 
@@ -14,13 +15,19 @@ function objectSchema(properties) {
   return { type: 'OBJECT', properties, required: Object.keys(properties) };
 }
 
+function dishSchema(properties) {
+  const nutrition = new Set(['calories_per_100g', 'protein_g_per_100g', 'carbs_g_per_100g',
+    'fats_g_per_100g', 'fiber_g_per_100g', 'sugar_g_per_100g']);
+  return { type: 'OBJECT', properties, required: Object.keys(properties).filter(k => !nutrition.has(k)) };
+}
+
 const SCAN_SCHEMA = objectSchema({
   description: string,
   confidence: number,
   total_grams: number,
   dishes: {
     type: 'ARRAY',
-    items: objectSchema({
+    items: dishSchema({
       name: string,
       portion_description: string,
       calories_per_100g: { type: 'INTEGER' },
@@ -95,7 +102,7 @@ function scanRequest(base64, correction = null) {
     : SCAN_PROMPT;
   return {
     contents: [{ parts: [
-      { text: prompt },
+      { text: prompt + '\nFor a plain single food only, if the dish name and its sole ingredient name exactly match the same entry in this list (case insensitive), omit the six per-100g nutrient fields; the server supplies them. Otherwise include all six nutrient fields. List: ' + referenceNames.join(' | ') },
       { inlineData: { mimeType: 'image/jpeg', data: base64 } },
     ] }],
     generationConfig: {

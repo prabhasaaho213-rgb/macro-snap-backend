@@ -104,6 +104,17 @@ function collectionRef(path) {
 }
 
 const db = {
+  async runTransaction(work) {
+    const writes = [];
+    const result = await work({
+      get: (ref) => ref.get(),
+      set: (ref, data, options) => writes.push(() => {
+        store.set(ref.path, options?.merge ? { ...(store.get(ref.path) || {}), ...data } : { ...data });
+      }),
+    });
+    writes.forEach((write) => write());
+    return result;
+  },
   collection: (name) => collectionRef(name),
   batch() {
     const ops = [];
@@ -864,4 +875,53 @@ test('the free step ceiling caps the score, not the stored history', async () =>
     20000,
     'the raw total must survive so an upgrade reveals it'
   );
+});
+
+test('a new week does not inherit or increment last week’s district moves', async () => {
+  const week = lb.isoWeek().week;
+  const previous = lb.isoWeek(Date.now() - 7 * 86400000).week;
+  store.set('leaderboardMeta/uid1', {
+    week: previous, stateKey: 'maharashtra', districtKey: 'pune', moves: 3,
+  });
+  const res = makeRes();
+  await routes.post['/leaderboard/sync'](makeReq({
+    name: 'Asha', stateKey: 'maharashtra', districtKey: 'nagpur', days: [],
+  }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.locationLocked, false);
+  assert.equal(store.get('leaderboardMeta/uid1').week, week);
+  assert.equal(store.get('leaderboardMeta/uid1').moves, 0);
+});
+
+test('late prior-week logs refresh existing rows without erasing closed-week points', async () => {
+  const week = lb.isoWeek();
+  const previous = lb.isoWeek(Date.now() - 7 * 86400000);
+  const sunday = previous.dates[6];
+  const scope = 'district_maharashtra_pune';
+  const path = `leaderboard/${previous.week}/scopes/${scope}/entries/uid1`;
+  store.set(path, { uid: 'uid1', points: 1 });
+  store.set('meals/late1', mealDoc(sunday + 'T12:00:00.000', 500));
+  store.set('scanLog/uid1', { days: { [sunday]: 1 } });
+  const res = makeRes();
+  await routes.post['/leaderboard/sync'](makeReq({
+    name: 'Asha', stateKey: 'maharashtra', districtKey: 'pune', days: [],
+  }), res);
+  assert.equal(res.statusCode, 200);
+  assert.ok(store.get(path).points > 1);
+  assert.equal(store.get(`leaderboard/${previous.week}/scopes/state_maharashtra/entries/uid1`), undefined);
+  assert.equal(res.body.week, week.week);
+});
+
+test('prior-week reconciliation also accepts late Thursday syncs', async () => {
+  const week = lb.isoWeek();
+  const previous = lb.isoWeek(Date.now() - 7 * 86400000);
+  const path = `leaderboard/${previous.week}/scopes/india/entries/uid1`;
+  store.set(path, { uid: 'uid1', points: 90 });
+  const ref = db.collection(`leaderboard/${previous.week}/scopes/india/entries`).doc('uid1');
+  await server._reconcilePriorWeek(db, 'uid1', {}, week, lb.addDays(week.dates[0], 3),
+    false, null, () => [ref]);
+  assert.equal(store.get(path).points, 90, 'closed-week points survive missing client-only facts');
+  await server._reconcilePriorWeek(db, 'uid1', {}, week, lb.addDays(week.dates[0], 3),
+    false, { resetWeek: previous.week }, () => [ref]);
+  assert.equal(store.get(path).points, 0, 'moderation reset still applies');
 });

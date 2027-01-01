@@ -454,24 +454,31 @@ test('legacy paid periods remain valid only until their recorded expiry', async 
   assert.equal(expired.body.subscribed, false);
 });
 
-test('analyze: free users are denied and Pro shares ten scans with barcode', async () => {
+test('analyze: eight AI scans are capped while barcode lookups do not spend them', async () => {
   const denied = makeRes();
   await callRoute('post', '/analyze', makeReq({}, 'token-a'), denied);
   assert.equal(denied.statusCode, 403);
   assert.equal(denied.body.error, 'pro_required');
   grantPro();
-  for (let i = 1; i <= 10; i++) {
+  for (let i = 1; i <= 8; i++) {
     const res = makeRes();
-    const route = i % 2 ? '/analyze' : '/scan/consume';
-    await callRoute('post', route, makeReq({ body: { kind: 'barcode' } }, 'token-a'), res);
+    await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.scans_used, i);
-    assert.equal(res.body.scans_remaining, 10 - i);
+    assert.equal(res.body.scans_remaining, 8 - i);
+    const barcode = makeRes();
+    await callRoute('post', '/scan/consume', makeReq({ body: { kind: 'barcode' } }, 'token-a'), barcode);
+    assert.equal(barcode.statusCode, 200);
+    assert.equal(barcode.body.scans_used, i);
   }
   const last = makeRes();
   await callRoute('post', '/analyze', makeReq({}, 'token-a'), last);
   assert.equal(last.statusCode, 403);
   assert.equal(last.body.error, 'scan_limit_reached');
+  const barcode = makeRes();
+  await callRoute('post', '/scan/consume', makeReq({ body: { kind: 'barcode' } }, 'token-a'), barcode);
+  assert.equal(barcode.statusCode, 200);
+  assert.equal(barcode.body.scans_used, 8);
 });
 
 test('analyze: the AI total weight becomes the starting serving', async () => {
@@ -550,12 +557,12 @@ test('analyze: a stale count from yesterday (IST) never blocks today', async () 
   assert.equal(fsDocs.users.uidA.scanDay, istDay());
 });
 
-test('analyze: Pro accounts are limited to ten scans', async () => {
+test('analyze: Pro accounts are limited to eight scans', async () => {
   fsDocs.users = { uidA: { subscribed: true, scanCount: 10, scanDay: istDay() } };
   const res = makeRes();
   await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
   assert.equal(res.statusCode, 403);
-  assert.equal(res.body.scans_limit, 10);
+  assert.equal(res.body.scans_limit, 8);
 });
 
 test('analyze: admin claim grants Pro access with the daily limit', async () => {
@@ -565,7 +572,7 @@ test('analyze: admin claim grants Pro access with the daily limit', async () => 
     await callRoute('post', '/analyze', makeReq({}, 'token-admin'), res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.subscribed, true);
-    assert.equal(res.body.scans_limit, 10);
+    assert.equal(res.body.scans_limit, 8);
   } finally { delete tokenClaims['token-admin']; }
 });
 
@@ -632,8 +639,8 @@ test('analyze: a low-confidence result refunds the scan and reports it as free',
     await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.scans_used, 0, 'a low-confidence scan is not charged');
-    assert.equal(res.body.scans_limit, 10);
-    assert.equal(res.body.scans_remaining, 10, 'the allowance is unchanged');
+    assert.equal(res.body.scans_limit, 8);
+    assert.equal(res.body.scans_remaining, 8, 'the allowance is unchanged');
     assert.equal(fsDocs.users.uidA.scanCount, 0, 'the reservation was handed back');
   } finally {
     global.fetch = confidentGeminiFetch;
@@ -658,7 +665,7 @@ test('analyze: an "Unknown" dish also refunds the scan (confidence high)', async
     await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.scans_used, 0, '"Unknown" is not a real identification');
-    assert.equal(res.body.scans_remaining, 10);
+    assert.equal(res.body.scans_remaining, 8);
     assert.equal(fsDocs.users.uidA.scanCount, 0);
   } finally {
     global.fetch = confidentGeminiFetch;
@@ -671,7 +678,7 @@ test('analyze: a real identification is still charged (the refund is not a free 
   await callRoute('post', '/analyze', makeReq({}, 'token-a'), res);
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.scans_used, 1, 'a confident result still spends a scan');
-  assert.equal(res.body.scans_remaining, 9);
+  assert.equal(res.body.scans_remaining, 7);
   assert.equal(fsDocs.users.uidA.scanCount, 1);
 });
 

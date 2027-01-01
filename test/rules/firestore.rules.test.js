@@ -368,7 +368,7 @@ test('only a current Play entitlement permits more than three habits', async () 
 
 test('billing tokens and submitted products are inaccessible to clients', async () => {
   const db = asUser('uid-a');
-  for (const collection of ['playPurchaseTokens', 'playSubscriptions', 'playAccountIds', 'foodSubmissions', 'textLogUsage']) {
+  for (const collection of ['playPurchaseTokens', 'playSubscriptions', 'playAccountIds', 'foodSubmissions', 'textLogUsage', 'aiMonthlySpend', 'aiMonthlyUsage']) {
     const ref = db.doc(collection + '/uid-a');
     await assertFails(ref.get());
     await assertFails(ref.set({ uid: 'uid-a' }));

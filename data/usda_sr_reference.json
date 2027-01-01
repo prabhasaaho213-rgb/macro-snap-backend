@@ -1,0 +1,335 @@
+{
+  "rice": {
+    "fdcId": 168878,
+    "description": "Rice, white, long-grain, regular, enriched, cooked",
+    "per100g": {
+      "sugar": 0.05,
+      "fiber": 0.4,
+      "protein": 2.69,
+      "fat": 0.28,
+      "carbs": 28.17,
+      "calories": 130.0
+    }
+  },
+  "brown_rice": {
+    "fdcId": 169704,
+    "description": "Rice, brown, long-grain, cooked (Includes foods for USDA's Food Distribution Program)",
+    "per100g": {
+      "fiber": 1.6,
+      "protein": 2.74,
+      "fat": 0.97,
+      "carbs": 25.58,
+      "calories": 123.0,
+      "sugar": 0.24
+    }
+  },
+  "quinoa": {
+    "fdcId": 168917,
+    "description": "Quinoa, cooked",
+    "per100g": {
+      "protein": 4.4,
+      "fiber": 2.8,
+      "fat": 1.92,
+      "carbs": 21.3,
+      "calories": 120.0,
+      "sugar": 0.87
+    }
+  },
+  "lentils": {
+    "fdcId": 172421,
+    "description": "Lentils, mature seeds, cooked, boiled, without salt",
+    "per100g": {
+      "sugar": 1.8,
+      "carbs": 20.13,
+      "calories": 116.0,
+      "protein": 9.02,
+      "fiber": 7.9,
+      "fat": 0.38
+    }
+  },
+  "chickpeas": {
+    "fdcId": 173757,
+    "description": "Chickpeas (garbanzo beans, bengal gram), mature seeds, cooked, boiled, without salt",
+    "per100g": {
+      "fiber": 7.6,
+      "sugar": 4.8,
+      "carbs": 27.42,
+      "calories": 164.0,
+      "fat": 2.59,
+      "protein": 8.86
+    }
+  },
+  "kidney_beans": {
+    "fdcId": 175194,
+    "description": "Beans, kidney, red, mature seeds, cooked, boiled, without salt",
+    "per100g": {
+      "sugar": 0.32,
+      "carbs": 22.8,
+      "calories": 127.0,
+      "fat": 0.5,
+      "protein": 8.67,
+      "fiber": 7.4
+    }
+  },
+  "black_beans": {
+    "fdcId": 173735,
+    "description": "Beans, black, mature seeds, cooked, boiled, without salt",
+    "per100g": {
+      "sugar": 0.32,
+      "fat": 0.54,
+      "carbs": 23.71,
+      "calories": 132.0,
+      "protein": 8.86,
+      "fiber": 8.7
+    }
+  },
+  "chicken": {
+    "fdcId": 171477,
+    "description": "Chicken, broilers or fryers, breast, meat only, cooked, roasted",
+    "per100g": {
+      "fat": 3.57,
+      "carbs": 0.0,
+      "calories": 165.0,
+      "protein": 31.02,
+      "fiber": 0.0,
+      "sugar": 0.0
+    }
+  },
+  "salmon": {
+    "fdcId": 171998,
+    "description": "Fish, salmon, Atlantic, wild, cooked, dry heat",
+    "per100g": {
+      "protein": 25.44,
+      "fiber": 0.0,
+      "fat": 8.13,
+      "carbs": 0.0,
+      "calories": 182.0
+    }
+  },
+  "egg": {
+    "fdcId": 173424,
+    "description": "Egg, whole, cooked, hard-boiled",
+    "per100g": {
+      "sugar": 1.12,
+      "fiber": 0.0,
+      "calories": 155.0,
+      "protein": 12.58,
+      "fat": 10.61,
+      "carbs": 1.12
+    }
+  },
+  "tofu": {
+    "fdcId": 172475,
+    "description": "Tofu, raw, firm, prepared with calcium sulfate",
+    "per100g": {
+      "fiber": 2.3,
+      "carbs": 2.78,
+      "calories": 144.0,
+      "protein": 17.27,
+      "fat": 8.72
+    }
+  },
+  "soybeans": {
+    "fdcId": 169283,
+    "description": "Soybeans, green, cooked, boiled, drained, without salt",
+    "per100g": {
+      "fat": 6.4,
+      "carbs": 11.05,
+      "calories": 141.0,
+      "protein": 12.35,
+      "fiber": 4.2
+    }
+  },
+  "yogurt": {
+    "fdcId": 170894,
+    "description": "Yogurt, Greek, plain, nonfat (Includes foods for USDA's Food Distribution Program)",
+    "per100g": {
+      "fiber": 0.0,
+      "protein": 10.19,
+      "fat": 0.39,
+      "carbs": 3.6,
+      "calories": 59.0,
+      "sugar": 3.24
+    }
+  },
+  "milk": {
+    "fdcId": 170872,
+    "description": "Milk, lowfat, fluid, 1% milkfat, with added vitamin A and vitamin D",
+    "per100g": {
+      "protein": 3.37,
+      "fat": 0.97,
+      "carbs": 4.99,
+      "calories": 42.0,
+      "fiber": 0.0,
+      "sugar": 5.2
+    }
+  },
+  "whole_milk": {
+    "fdcId": 171265,
+    "description": "Milk, whole, 3.25% milkfat, with added vitamin D",
+    "per100g": {
+      "fat": 3.25,
+      "sugar": 5.05,
+      "carbs": 4.8,
+      "calories": 61.0,
+      "fiber": 0.0,
+      "protein": 3.15
+    }
+  },
+  "oats": {
+    "fdcId": 173905,
+    "description": "Cereals, oats, regular and quick, unenriched, cooked with water (includes boiling and microwaving), without salt",
+    "per100g": {
+      "protein": 2.54,
+      "fiber": 1.7,
+      "sugar": 0.27,
+      "fat": 1.52,
+      "carbs": 12.0,
+      "calories": 71.0
+    }
+  },
+  "bread": {
+    "fdcId": 172688,
+    "description": "Bread, whole-wheat, commercially prepared",
+    "per100g": {
+      "fat": 3.5,
+      "carbs": 42.71,
+      "calories": 252.0,
+      "sugar": 4.34,
+      "protein": 12.45,
+      "fiber": 6.0
+    }
+  },
+  "potato": {
+    "fdcId": 170440,
+    "description": "Potatoes, boiled, cooked without skin, flesh, without salt",
+    "per100g": {
+      "carbs": 20.01,
+      "calories": 86.0,
+      "fat": 0.1,
+      "protein": 1.71,
+      "fiber": 1.8,
+      "sugar": 0.89
+    }
+  },
+  "broccoli": {
+    "fdcId": 169967,
+    "description": "Broccoli, cooked, boiled, drained, without salt",
+    "per100g": {
+      "fat": 0.41,
+      "sugar": 1.39,
+      "fiber": 3.3,
+      "protein": 2.38,
+      "carbs": 7.18,
+      "calories": 35.0
+    }
+  },
+  "carrot": {
+    "fdcId": 170394,
+    "description": "Carrots, cooked, boiled, drained, without salt",
+    "per100g": {
+      "fat": 0.18,
+      "protein": 0.76,
+      "fiber": 3.0,
+      "carbs": 8.22,
+      "calories": 35.0,
+      "sugar": 3.45
+    }
+  },
+  "spinach": {
+    "fdcId": 168463,
+    "description": "Spinach, cooked, boiled, drained, without salt",
+    "per100g": {
+      "carbs": 3.75,
+      "fat": 0.26,
+      "sugar": 0.43,
+      "protein": 2.97,
+      "fiber": 2.4,
+      "calories": 23.0
+    }
+  },
+  "peas": {
+    "fdcId": 170420,
+    "description": "Peas, green, cooked, boiled, drained, without salt",
+    "per100g": {
+      "carbs": 15.63,
+      "calories": 84.0,
+      "sugar": 5.93,
+      "fat": 0.22,
+      "protein": 5.36,
+      "fiber": 5.5
+    }
+  },
+  "banana": {
+    "fdcId": 173944,
+    "description": "Bananas, raw",
+    "per100g": {
+      "carbs": 22.84,
+      "calories": 89.0,
+      "fiber": 2.6,
+      "protein": 1.09,
+      "sugar": 12.23,
+      "fat": 0.33
+    }
+  },
+  "apple": {
+    "fdcId": 171688,
+    "description": "Apples, raw, with skin (Includes foods for USDA's Food Distribution Program)",
+    "per100g": {
+      "carbs": 13.81,
+      "calories": 52.0,
+      "fat": 0.17,
+      "sugar": 10.39,
+      "fiber": 2.4,
+      "protein": 0.26
+    }
+  },
+  "peanut_butter": {
+    "fdcId": 172470,
+    "description": "Peanut butter, smooth style, without salt",
+    "per100g": {
+      "protein": 22.21,
+      "fiber": 5.0,
+      "sugar": 10.49,
+      "fat": 51.36,
+      "carbs": 22.31,
+      "calories": 598.0
+    }
+  },
+  "walnuts": {
+    "fdcId": 170187,
+    "description": "Nuts, walnuts, english",
+    "per100g": {
+      "carbs": 13.71,
+      "calories": 654.0,
+      "sugar": 2.61,
+      "protein": 15.23,
+      "fiber": 6.7,
+      "fat": 65.21
+    }
+  },
+  "olive_oil": {
+    "fdcId": 171413,
+    "description": "Oil, olive, salad or cooking",
+    "per100g": {
+      "fat": 100.0,
+      "carbs": 0.0,
+      "calories": 884.0,
+      "protein": 0.0,
+      "fiber": 0.0,
+      "sugar": 0.0
+    }
+  },
+  "avocado": {
+    "fdcId": 171705,
+    "description": "Avocados, raw, all commercial varieties",
+    "per100g": {
+      "protein": 2.0,
+      "fiber": 6.7,
+      "fat": 14.66,
+      "sugar": 0.66,
+      "carbs": 8.53,
+      "calories": 160.0
+    }
+  }
+}

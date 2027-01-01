@@ -528,6 +528,7 @@ function registerAccountRoutes(app, {
           'playSubscriptions',
           'textLogUsage',
           'aiDailyUsage',
+          'aiMonthlyUsage',
           'friendIndex',
           'userIndex',
           'users',
@@ -539,6 +540,9 @@ function registerAccountRoutes(app, {
         }
         // The Play account index is keyed by a hash of the Firebase UID.
         const playAccountKey = crypto.createHash('sha256').update(fUid).digest('hex');
+        if (!await firestore.del('aiMonthlySpend/' + playAccountKey)) {
+          note('aiMonthlySpend not deleted');
+        }
         if (!await firestore.del('playAccountIds/' + playAccountKey)) {
           note('playAccountIds not deleted');
         }

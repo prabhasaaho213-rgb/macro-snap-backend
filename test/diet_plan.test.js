@@ -73,6 +73,9 @@ Module._load = function (request, parent, isMain) {
     case 'pg': return pgStub;
     case 'razorpay': return { subscriptions: { create: async () => ({}) }, payments: { fetch: async () => ({}) } };
     case './firestore': return firestoreStub;
+    // Exercise the Gemini fallback and its dietary validation independently
+    // of the local planner, which has its own integration tests.
+    case '../local_diet_planner': return { buildLocalPlan: () => null };
     default: return origLoad.apply(this, arguments);
   }
 };
@@ -133,6 +136,22 @@ beforeEach(() => {
   quotaDocs.clear();
   gemini.prompts.length = 0;
   gemini.replies.length = 0;
+});
+
+test('Pro can generate four diet plans per month and the fifth is blocked', async () => {
+  const body = { weight: 70, height: 170, age: 25, gender: 'male',
+    goal: 'maintain', activity: 'moderate', diet: 'vegetarian' };
+  for (let i = 0; i < 4; i++) {
+    gemini.replies.push(vegPlan);
+    const res = makeRes();
+    await handler(makeReq(body), res);
+    assert.equal(res.statusCode, 200);
+  }
+  const blocked = makeRes();
+  await handler(makeReq(body), blocked);
+  assert.equal(blocked.statusCode, 429);
+  assert.equal(blocked.payload.error, 'monthly_limit_reached');
+  assert.equal(gemini.prompts.length, 4);
 });
 
 test('vegetarian request puts a strict vegetarian constraint in the prompt', async () => {

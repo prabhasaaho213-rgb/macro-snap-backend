@@ -66,4 +66,45 @@ async function refundDailyAi({ firestore, reservation }) {
   }
 }
 
-module.exports = { usageSummary, reserveDailyAi, refundDailyAi };
+// Monthly plan generation uses a separate document so a daily reset cannot
+// erase the monthly allowance. The month boundary follows the app's IST day.
+async function reserveMonthlyAi({ firestore, uid, month, kind, limit }) {
+  if (!uid || !/^\d{4}-\d{2}$/.test(month) || !firestore.isEnabled()) return { unavailable: true };
+  try {
+    const db = firestore.getDb();
+    const ref = db.collection('aiMonthlyUsage').doc(uid);
+    const reservationId = randomUUID();
+    return await db.runTransaction(async tx => {
+      const snapshot = await tx.get(ref);
+      const data = snapshot.exists ? snapshot.data() || {} : {};
+      const counts = data.month === month ? (data.counts || {}) : {};
+      const count = Number(counts[kind]) || 0;
+      if (count >= limit) return { ok: false };
+      const reservations = data.month === month ? (data.reservations || {}) : {};
+      tx.set(ref, { month, counts: { ...counts, [kind]: count + 1 },
+        reservations: { ...reservations, [reservationId]: kind } });
+      return { ok: true, reservationId, month, kind, uid };
+    });
+  } catch (_) { return { unavailable: true }; }
+}
+
+async function refundMonthlyAi({ firestore, reservation }) {
+  if (!reservation?.reservationId || !firestore.isEnabled()) return false;
+  try {
+    const db = firestore.getDb();
+    const ref = db.collection('aiMonthlyUsage').doc(reservation.uid);
+    return await db.runTransaction(async tx => {
+      const snapshot = await tx.get(ref);
+      const data = snapshot.exists ? snapshot.data() || {} : {};
+      const reservations = { ...(data.reservations || {}) };
+      if (data.month !== reservation.month || reservations[reservation.reservationId] !== reservation.kind) return false;
+      delete reservations[reservation.reservationId];
+      const counts = { ...(data.counts || {}) };
+      counts[reservation.kind] = Math.max(0, (Number(counts[reservation.kind]) || 0) - 1);
+      tx.set(ref, { month: data.month, counts, reservations });
+      return true;
+    });
+  } catch (_) { return false; }
+}
+
+module.exports = { usageSummary, reserveDailyAi, refundDailyAi, reserveMonthlyAi, refundMonthlyAi };

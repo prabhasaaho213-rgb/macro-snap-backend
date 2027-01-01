@@ -21,7 +21,7 @@ function fakeFirestore() {
   return { isEnabled: () => true, getDb: () => db };
 }
 
-test('free rechecks are bound to the owner, photo, lifetime and attempt budget', async () => {
+test('rechecks are bound to the owner, photo, lifetime and attempt budget', async () => {
   let now = 1000;
   const receipts = createScanCorrectionReceipts(fakeFirestore(), () => now);
   const photo = Buffer.from('photo');
@@ -41,19 +41,22 @@ test('free rechecks are bound to the owner, photo, lifetime and attempt budget',
   assert.equal(await receipts.claim(expired, 'owner', photo), false);
 });
 
-test('recheck works at the daily scan limit without reserving or recording a scan', async () => {
+test('recheck uses the shared daily allowance and refunds failed requests', async () => {
   const routes = {};
   const photo = Buffer.from('photo');
   let confidence = 0.9;
   let modelFails = false;
   let releases = 0;
-  const unexpected = () => { throw new Error('A recheck must not spend a scan'); };
+  let used = 7;
+  let refunded = 0;
+  const unexpected = () => { throw new Error('A recheck must not record a new meal'); };
   registerScanRoutes({ post: (path, ...handlers) => { routes[path] = handlers.at(-1); } }, {
-    MAX_DISHES: 12, SCAN_LIMIT_DAILY: 10,
+    MAX_DISHES: 12, SCAN_LIMIT_DAILY: 8,
     requireAuth: () => {}, rateLimit: () => {}, upload: { single: () => {} },
     identityOf: () => ({ uid: 'owner' }),
-    entitlementsFor: async () => ({ subscribed: true, scans_used: 10, scan_day: '2026-12-27' }),
-    reserveScan: unexpected, releaseScan: unexpected, recordScan: unexpected,
+    entitlementsFor: async () => ({ subscribed: true, scans_used: used, scan_day: '2026-12-27' }),
+    reserveScan: async () => ({ ok: true, used: ++used }),
+    releaseScan: async () => { used--; refunded++; }, recordScan: unexpected,
     correctionReceipts: {
       claim: async (token, uid, image) => token === 'receipt' && uid === 'owner' && image.equals(photo),
       release: async () => { releases++; },
@@ -62,7 +65,9 @@ test('recheck works at the daily scan limit without reserving or recording a sca
     geminiGenerate: async () => {
       if (modelFails) throw new Error('model unavailable');
       return { ok: true, json: async () => ({ candidates: [{
-        content: { parts: [{ text: JSON.stringify({ confidence, dishes: [{ name: 'Paneer' }] }) }] },
+        content: { parts: [{ text: JSON.stringify({ confidence, dishes: [{ name: 'Paneer',
+          calories_per_100g: 265, protein_g_per_100g: 18, carbs_g_per_100g: 3, fats_g_per_100g: 20,
+        }] }) }] },
       }] }) };
     },
     parseScanCorrection, parseScanResponse, verifyScanCorrection, scanRequest: () => ({}),
@@ -78,18 +83,26 @@ test('recheck works at the daily scan limit without reserving or recording a sca
   const res = { status: (code) => { status = code; return res; }, json: (value) => { body = value; } };
   await routes['/analyze/recheck'](req, res);
   assert.equal(status, 200);
-  assert.equal(body.scans_used, 10);
+  assert.equal(body.scans_used, 8);
   assert.equal(body.correction_applied, true);
   assert.equal(body.dishes[0].name, 'Paneer');
   assert.equal(releases, 0);
+  await routes['/analyze/recheck'](req, res);
+  assert.equal(status, 403, 'rechecks stop when the shared allowance is exhausted');
+  used = 7;
+  status = 200;
   modelFails = true;
   await assert.rejects(() => routes['/analyze/recheck'](req, res), /model unavailable/);
   assert.equal(releases, 1);
+  assert.equal(used, 7, 'failed model request returns its scan');
   modelFails = false;
   confidence = 0.2;
   await routes['/analyze/recheck'](req, res);
   assert.equal(releases, 2);
+  used = 7;
   req.file.buffer = Buffer.from('different photo');
   await routes['/analyze/recheck'](req, res);
   assert.equal(status, 409);
+  assert.equal(used, 7, 'invalid receipt returns its scan');
+  assert.equal(refunded, 2);
 });

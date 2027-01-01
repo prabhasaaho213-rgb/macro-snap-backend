@@ -1,4 +1,5 @@
 'use strict';
+const { applyReferenceNutrition } = require('../food_reference');
 
 function registerScanRoutes(app, {
   MAX_DISHES,
@@ -25,6 +26,7 @@ function registerScanRoutes(app, {
   sendFailure,
   takeRefundBudget,
   totalGramsFrom,
+  trackLocalUsage,
   upload,
   verifyScanCorrection
 }) {
@@ -34,11 +36,8 @@ function registerScanRoutes(app, {
       const id = identityOf(req);
       const ent = await entitlementsFor(id);
       if (!ent.subscribed) return res.status(403).json({ error: 'pro_required' });
-      const reservation = await reserveScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
-      if (reservation.unavailable) return res.status(503).json({ error: 'temporarily_unavailable' });
-      if (!reservation.ok) return res.status(403).json({ error: 'scan_limit_reached', ...ent,
-        scans_used: reservation.used ?? SCAN_LIMIT_DAILY, scans_remaining: 0 });
-      return res.json({ ...ent, scans_used: reservation.used, scans_remaining: SCAN_LIMIT_DAILY - reservation.used });
+      // Compatibility for older clients. Database lookups do not spend AI scans.
+      return res.json(ent);
     } catch (e) { return sendFailure(req, res, e); }
   });
 
@@ -64,18 +63,15 @@ function registerScanRoutes(app, {
       if (correction && !correction.receipt) {
         return res.status(400).json({ error: 'scan_receipt_required' });
       }
-      if (!correction && ent.scans_used >= SCAN_LIMIT_DAILY) {
+      if (ent.scans_used >= SCAN_LIMIT_DAILY) {
         return res.status(403).json({ error: 'scan_limit_reached', ...ent });
       }
-      // Corrections use a photo-bound receipt and never spend a scan.
-      let reservation = null;
-      if (!correction) {
-        reservation = await reserveScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
-        if (reservation.unavailable) return res.status(503).json({ error: 'temporarily_unavailable' });
-        if (!reservation.ok) {
-          return res.status(403).json({ error: 'scan_limit_reached', ...ent,
-            scans_used: reservation.used ?? SCAN_LIMIT_DAILY, scans_remaining: 0 });
-        }
+      // Rechecks share the same daily allowance as new scans.
+      let reservation = await reserveScan({ uid: id.uid, identifier: id.identifier, day: ent.scan_day });
+      if (reservation.unavailable) return res.status(503).json({ error: 'temporarily_unavailable' });
+      if (!reservation.ok) {
+        return res.status(403).json({ error: 'scan_limit_reached', ...ent,
+          scans_used: reservation.used ?? SCAN_LIMIT_DAILY, scans_remaining: 0 });
       }
 
       // From here on the scan is paid for. Any failure below must hand it
@@ -96,6 +92,7 @@ function registerScanRoutes(app, {
       };
 
       let json;
+      let usedReference = false;
       let jpegBuffer;
       let correctionClaimed = false;
       const releaseCorrection = async () => {
@@ -104,7 +101,7 @@ function registerScanRoutes(app, {
         try {
           await correctionReceipts.release(correction.receipt, id.uid);
         } catch (e) {
-          console.error('Could not restore free recheck slot:', e.message);
+          console.error('Could not restore recheck receipt slot:', e.message);
         }
       };
       try {
@@ -117,19 +114,38 @@ function registerScanRoutes(app, {
         if (correction) {
           correctionClaimed = await correctionReceipts.claim(correction.receipt, id.uid, jpegBuffer);
           if (!correctionClaimed) {
+            await refundScan();
             return res.status(409).json({ error: 'scan_receipt_invalid_or_expired' });
           }
         }
         const base64 = jpegBuffer.toString('base64');
         const modelCorrection = correction ? { ...correction } : null;
         if (modelCorrection) delete modelCorrection.receipt;
-        const resp = await geminiGenerate(scanRequest(base64, modelCorrection), 'scan');
+        const resp = await geminiGenerate(scanRequest(base64, modelCorrection), correction ? 'recheck' : 'scan', id.uid);
 
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
 
         json = parseScanResponse(data);
         verifyScanCorrection(json, correction);
+        const candidates = Array.isArray(json.dishes) && json.dishes.length
+          ? json.dishes : [json];
+        for (const dish of candidates) {
+          if (!dish || typeof dish !== 'object') continue;
+          if (applyReferenceNutrition(dish)) {
+            usedReference = true;
+            continue;
+          }
+          if (String(dish.name || '').trim().toLowerCase() === 'unknown') continue;
+          const required = [['calories_per_100g', 'calories'], ['protein_g_per_100g', 'protein_g'],
+            ['carbs_g_per_100g', 'carbs_g'], ['fats_g_per_100g', 'fats_g']];
+          if (required.some(keys => {
+            const value = dish[keys[0]] ?? dish[keys[1]];
+            return typeof value !== 'number' || !Number.isFinite(value) || value < 0;
+          })) {
+            throw new Error('Incomplete nutrition estimate from AI');
+          }
+        }
       } catch (e) {
         // The analysis failed AFTER the scan was reserved — hand it back so a
         // Gemini/parse error never costs the user an allowance.
@@ -140,7 +156,7 @@ function registerScanRoutes(app, {
 
       // The scan was already reserved up front, so there is nothing left to
       // increment here — these are just the numbers the reservation produced.
-      // Pro/admin never reserved, so they still report the untouched count.
+      // Both original scans and rechecks use the reserved count.
       let scansUsed = reservation ? reservation.used : ent.scans_used;
       let scansLimit = SCAN_LIMIT_DAILY;
 
@@ -165,6 +181,7 @@ function registerScanRoutes(app, {
           name: cleanText(d.name, 'Unknown'),
           portion_description: cleanText(d.portion_description, '', 80),
           ...macrosFrom(d),
+          ...(d.nutrition_source ? { nutrition_source: d.nutrition_source, fdc_id: d.fdc_id } : {}),
           suitable_for: cleanSuitableFor(d.suitable_for),
           // Per-dish weight and component list (see the prompt above). Both are
           // optional: an older prompt, or a photo where the components cannot be
@@ -189,6 +206,7 @@ function registerScanRoutes(app, {
         scan_day: ent.scan_day,
         reset_at: ent.reset_at
       };
+      if (usedReference && trackLocalUsage) await trackLocalUsage('scan_reference');
       if (correction) normalized.correction_applied = true;
       if (correction?.targetOnly) normalized.correction_target_only = true;
 
@@ -201,7 +219,7 @@ function registerScanRoutes(app, {
       }
       if (correction && normalized.confidence < 0.5) await releaseCorrection();
 
-      // A low-confidence or "Unknown" result is not a real identification. The
+      // A low-confidence or "Unknown" original result is not a real identification. The
       // app's low-confidence banner tells the user such a scan is NOT counted,
       // so honour that promise: hand the reservation back and report the
       // corrected numbers. Without this the server kept the scan while the app
@@ -213,7 +231,7 @@ function registerScanRoutes(app, {
       // so this is a no-op for them. The /analyze rate limit still bounds how
       // much Gemini work a stream of unidentified images can trigger.
       let refunded = false;
-      if (reservation) {
+      if (reservation && !correction) {
         const unidentified =
           normalized.confidence < 0.5 ||
           normalized.dishes.some((d) => String(d.name || '').toLowerCase() === 'unknown');

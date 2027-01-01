@@ -20,17 +20,59 @@ function fromUsda(food, barcode) {
     sugar: value(2000, 'G') || 0, source: 'USDA FoodData Central' };
 }
 
-function registerFoodCatalog(app, { requireAuth, rateLimit, firestore, identityOf }) {
+function fromOpenFoodFacts(data, barcode) {
+  if (Number(data?.status) !== 1 || !data.product) return null;
+  const p = data.product;
+  const name = typeof p.product_name === 'string' ? p.product_name.trim() : '';
+  if (!name) return null;
+  const n = p.nutriments || {};
+  const value = (v, max) => {
+    if (v == null || v === '') return null;
+    const x = Number(v);
+    return Number.isFinite(x) && x >= 0 && x <= max ? x : null;
+  };
+  const protein = value(n.proteins_100g, 100);
+  const carbs = value(n.carbohydrates_100g, 100);
+  const fat = value(n.fat_100g, 100);
+  const kcal = value(n['energy-kcal_100g'], 900) ??
+    value(n.energy_100g == null ? null : Number(n.energy_100g) / 4.184, 900);
+  if ([kcal, protein, carbs, fat].every(x => x == null)) return null;
+  return { barcode, name, brand: String(p.brands || '').split(',')[0].trim(),
+    calories: kcal ?? (protein || 0) * 4 + (carbs || 0) * 4 + (fat || 0) * 9,
+    protein: protein || 0, carbs: carbs || 0, fat: fat || 0,
+    fiber: value(n.fiber_100g, 100) || 0, sugar: value(n.sugars_100g, 100) || 0,
+    source: 'Open Food Facts' };
+}
+
+function registerFoodCatalog(app, { requireAuth, rateLimit, firestore, identityOf, entitlementsFor }) {
   app.get('/food/barcode/:code', requireAuth, rateLimit('/food/barcode'), async (req, res) => {
     const code = req.params.code;
     if (!GTIN.test(code)) return res.status(400).json({ error: 'Invalid barcode' });
-    if (!process.env.USDA_FDC_API_KEY) return res.status(503).json({ error: 'Catalog unavailable' });
+    try {
+      if (!(await entitlementsFor(identityOf(req))).subscribed) {
+        return res.status(403).json({ error: 'pro_required' });
+      }
+    } catch (_) { return res.status(503).json({ error: 'Catalog unavailable' }); }
+    let offFailed = false;
+    try {
+      const off = await fetch('https://world.openfoodfacts.org/api/v2/product/' + code +
+        '.json?fields=product_name,brands,nutriments', {
+        headers: { 'User-Agent': 'MacroSnap (macrosnap7@gmail.com)', Accept: 'application/json' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!off.ok) throw new Error('Open Food Facts request failed');
+      const food = fromOpenFoodFacts(await off.json(), code);
+      if (food) return res.json({ food });
+    } catch (_) { offFailed = true; }
+    if (!process.env.USDA_FDC_API_KEY) {
+      return offFailed ? res.status(503).json({ error: 'Catalog unavailable' }) : res.json({ food: null });
+    }
     try {
       const url = new URL('https://api.nal.usda.gov/fdc/v1/foods/search');
       url.searchParams.set('api_key', process.env.USDA_FDC_API_KEY);
       const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: code, dataType: ['Branded'], pageSize: 20 }),
-        signal: AbortSignal.timeout(8000) });
+        signal: AbortSignal.timeout(5000) });
       if (!response.ok) throw new Error('USDA request failed');
       const data = await response.json();
       const food = (data.foods || []).map((item) => fromUsda(item, code)).find(Boolean);
@@ -55,4 +97,4 @@ function registerFoodCatalog(app, { requireAuth, rateLimit, firestore, identityO
     } catch (_) { return res.sendStatus(503); }
   });
 }
-module.exports = { registerFoodCatalog, fromUsda };
+module.exports = { registerFoodCatalog, fromUsda, fromOpenFoodFacts };

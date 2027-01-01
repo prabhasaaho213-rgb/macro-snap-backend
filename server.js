@@ -1,4 +1,6 @@
-const { usageSummary, reserveDailyAi, refundDailyAi } = require('./ai_usage');
+const { usageSummary, reserveDailyAi, refundDailyAi, reserveMonthlyAi, refundMonthlyAi } = require('./ai_usage');
+const { usageConfig, usageEvent, recordUsage, recordLocalUsage } = require('./gemini_usage_dashboard');
+const { AiBudgetError, budgetConfig, prepareBudgetRequest, actualCost, reserveSpend, settleSpend } = require('./ai_spend_budget');
 require('dotenv').config();
 const express = require('express');
 const helmet = require('helmet');
@@ -165,9 +167,56 @@ const GEMINI_API_VERSION = process.env.GEMINI_API_VERSION || 'v1';
 // paid an allowance for a photo that was never analysed. 25 s leaves room for
 // a large image plus the model's thinking, and short of Vercel's 60 s cap.
 const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS) || 25000;
+const geminiUsageConfig = usageConfig(GEMINI_MODEL);
+const aiBudgetConfig = budgetConfig(GEMINI_MODEL);
+let lastUsageWarningAt = 0;
 
-async function geminiGenerate(body, operation = 'other') {
-  const response = await fetch(
+function warnUsageUnavailable() {
+  const now = Date.now();
+  if (now - lastUsageWarningAt < 60000) return;
+  lastUsageWarningAt = now;
+  console.warn(JSON.stringify({ event: 'gemini_usage_tracking_unconfirmed' }));
+}
+
+// Metrics are best effort and must never hold up a user request indefinitely.
+async function trackGeminiUsage(operation, status, metadata) {
+  let timer;
+  try {
+    const recorded = await Promise.race([
+      recordUsage(firestore, geminiUsageConfig,
+        usageEvent(geminiUsageConfig, operation, status, metadata)),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 750); }),
+    ]);
+    if (recorded !== true) warnUsageUnavailable();
+  } catch (_) {
+    // A metrics outage must not interrupt Gemini.
+    warnUsageUnavailable();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function trackLocalUsage(kind) {
+  let timer;
+  try {
+    const recorded = await Promise.race([
+      recordLocalUsage(firestore, geminiUsageConfig, kind),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 750); }),
+    ]);
+    if (recorded !== true) warnUsageUnavailable();
+  } catch (_) {
+    warnUsageUnavailable();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function geminiGenerate(body, operation = 'other', uid) {
+  const prepared = prepareBudgetRequest(typeof body === 'string' ? JSON.parse(body) : body, operation, aiBudgetConfig);
+  const spend = await reserveSpend(firestore, uid, prepared.reserve, aiBudgetConfig);
+  let response;
+  try {
+    response = await fetch(
     `https://generativelanguage.googleapis.com/${GEMINI_API_VERSION}/models/${GEMINI_MODEL}:generateContent`,
     {
       method: 'POST',
@@ -177,19 +226,28 @@ async function geminiGenerate(body, operation = 'other') {
       },
       // Accepts a pre-stringified body or a plain object, whichever the
       // caller already has (the /analyze prompt is built as a string).
-      body: typeof body === 'string' ? body : JSON.stringify(body),
+      body: JSON.stringify(prepared.body),
       signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
     }
-  );
+    );
+  } catch (error) {
+    await settleSpend(firestore, spend, null);
+    await trackGeminiUsage(operation, 0, null);
+    throw error;
+  }
+  let metadata = null;
   if (response.ok && typeof response.clone === 'function') {
     try {
       const payload = await response.clone().json();
-      const summary = usageSummary(payload.usageMetadata, operation);
+      metadata = payload.usageMetadata;
+      const summary = usageSummary(metadata, operation);
       if (summary) console.info(JSON.stringify(summary));
     } catch (_) {
       // Metrics must never prevent a valid response from reaching the user.
     }
   }
+  await settleSpend(firestore, spend, actualCost(aiBudgetConfig, metadata));
+  await trackGeminiUsage(operation, response.status, metadata);
   return response;
 }
 
@@ -313,7 +371,7 @@ function memoryRateLimitFor(bucketKey, limit) {
 // Express guard for one of the RATE_WINDOWS routes. 429 with Retry-After.
 const SHARED_LIMIT_REQUIRED = new Set([
   '/chat', '/analyze', '/analyze/text', '/generate-diet-plan', '/scan/consume',
-  '/meals/photo',
+  '/meals/photo', '/food/barcode',
 ]);
 
 function rateLimit(route) {
@@ -356,6 +414,9 @@ class SafeError extends Error {}
 // route in the server log (falling back to 'api' when the harness omits it),
 // so an operator can still trace a failure without the client seeing guts.
 function sendFailure(req, res, e) {
+  if (e instanceof AiBudgetError) {
+    return res.status(e.status).json({ error: e.code, message: e.message });
+  }
   if (e instanceof SafeError) {
     return res.status(500).json({ error: e.message });
   }
@@ -537,19 +598,25 @@ async function prepareImage(buffer) {
 
 // Free AI scans per IST day, per verified user. THE SERVER IS THE AUTHORITY:
 // the app's counter is only a display estimate (lib/services/scan_gate.dart).
-const SCAN_LIMIT_DAILY = 10;
-const CHAT_DAILY_LIMIT = 30;
-const DIET_DAILY_LIMIT = 3;
+const SCAN_LIMIT_DAILY = 8;
+const CHAT_DAILY_LIMIT = 3;
+const DIET_MONTHLY_LIMIT = 4;
 async function reserveFeature(req, res, kind, limit) {
-  const result = await reserveDailyAi({
-    firestore, uid: identityOf(req).uid, day: istDayKey(), kind, limit,
-  });
+  const uid = identityOf(req).uid;
+  const result = kind === 'diet'
+    ? await reserveMonthlyAi({ firestore, uid, month: istDayKey().slice(0, 7), kind, limit })
+    : await reserveDailyAi({ firestore, uid, day: istDayKey(), kind, limit });
   if (result.unavailable) {
     res.status(503).json({ error: 'temporarily_unavailable' });
     return false;
   }
   if (!result.ok) {
-    res.status(429).json({ error: 'daily_limit_reached' });
+    res.status(429).json({
+      error: kind === 'diet' ? 'monthly_limit_reached' : 'daily_limit_reached',
+      message: kind === 'diet'
+        ? 'You have used your 4 AI diet plans for this month.'
+        : 'You have used your 3 Guru chats for today.',
+    });
     return false;
   }
   return result;
@@ -1311,7 +1378,8 @@ function trustedIdentifier(id) {
   return null;
 }
 
-registerAdminDashboard(app, { requireAuth, identityOf, firestore, proUntilActive, sendFailure });
+registerAdminDashboard(app, { requireAuth, identityOf, firestore, proUntilActive, sendFailure,
+  geminiUsageConfig });
 
 
 
@@ -1795,10 +1863,10 @@ async function scoreWeekFacts(db, uid, body, week, today, stepCap = null) {
   return { dayPoints, weekPoints, stepLog };
 }
 
-// Reconcile late Sunday logs on Monday/Tuesday. Only update rows that already
+// Reconcile late Sunday logs during the following week. Only update rows that already
 // exist, so this cannot rejoin a board or recreate a removed membership.
 async function reconcilePriorWeek(db, uid, body, week, today, pro, moderation, refsFor) {
-  if (today > lb.addDays(week.dates[0], 1)) return;
+  if (today < week.dates[0]) return;
   const previous = lb.isoWeek(Date.now() - 7 * 86400000);
   const refs = refsFor(previous);
   const snapshots = await Promise.all(refs.map((ref) => ref.get()));
@@ -1810,7 +1878,13 @@ async function reconcilePriorWeek(db, uid, body, week, today, pro, moderation, r
   const points = moderation?.resetWeek === previous.week ? 0 : scored.weekPoints;
   await Promise.all(existing.map((ref) => db.runTransaction(async (tx) => {
     const current = await tx.get(ref);
-    if (current.exists) tx.set(ref, { points, updatedAt: new Date() }, { merge: true });
+    // A late sync can omit client-only facts from the closed week. Keep the
+    // already awarded score unless an explicit moderation reset applies.
+    if (current.exists) {
+      const prior = Number(current.data()?.points) || 0;
+      const finalPoints = moderation?.resetWeek === previous.week ? 0 : Math.max(prior, points);
+      tx.set(ref, { points: finalPoints, updatedAt: new Date() }, { merge: true });
+    }
   })));
 }
 
@@ -2243,8 +2317,9 @@ async function leaderboardGc(req, res) {
 // _db.collection('habitData')), and the app contains no '/habits/sync' or
 // '/habits/list' call anywhere. They were dead, so they are removed.
 
-registerFoodCatalog(app, { requireAuth, rateLimit, identityOf, firestore });
-registerTextLog(app, { requireAuth, rateLimit, identityOf, entitlementsFor, firestore, geminiGenerate, istDayKey });
+registerFoodCatalog(app, { requireAuth, rateLimit, identityOf, firestore, entitlementsFor });
+registerTextLog(app, { requireAuth, rateLimit, identityOf, entitlementsFor, reserveScan, releaseScan,
+  geminiGenerate, istDayKey, istDayEndsAt, SCAN_LIMIT_DAILY });
 
 playBilling.register(app, { requireAuth, rateLimit, identityOf, entitlementsFor });
 
@@ -2285,7 +2360,7 @@ async function deleteEveryMatching(db, query) {
 require('./chat_routes').registerChatRoutes(app, {
   requireAuth, rateLimit, identityOf, entitlementsFor, reserveFeature,
   CHAT_DAILY_LIMIT, CHAT_SYSTEM_PROMPT, guruContextBlock, geminiGenerate,
-  refundDailyAi, firestore, sendFailure,
+  refundDailyAi, firestore, sendFailure, trackLocalUsage,
 });
 require('./subscription_status').registerSubscriptionStatus(app, {
   requireAuth, identityOf, isAdminUser, playBilling, firestore,
@@ -2317,11 +2392,12 @@ require('./routes/scan_routes').registerScanRoutes(app, {
   sendFailure,
   takeRefundBudget,
   totalGramsFrom,
+  trackLocalUsage,
   upload,
   verifyScanCorrection
 });
 require('./routes/diet_routes').registerDietRoutes(app, {
-  DIET_DAILY_LIMIT,
+  DIET_MONTHLY_LIMIT,
   NON_VEGAN_RE,
   NON_VEG_RE,
   SafeError,
@@ -2332,9 +2408,10 @@ require('./routes/diet_routes').registerDietRoutes(app, {
   geminiGenerate,
   identityOf,
   rateLimit,
-  refundDailyAi,
+  refundMonthlyAi,
   requireAuth,
   reserveFeature,
+  trackLocalUsage,
   sendFailure
 });
 require('./routes/account_routes').registerAccountRoutes(app, {
@@ -2455,6 +2532,7 @@ module.exports._prepareImage = prepareImage;
 // Test seam: the shared week scorer (step ceiling behaviour is unit-tested
 // without needing the clock to cooperate).
 module.exports._scoreWeekFacts = scoreWeekFacts;
+module.exports._reconcilePriorWeek = reconcilePriorWeek;
 // Test hook: the deletion tombstone's fingerprint and retention window. The
 // retained record must not be a readable identifier, and that is worth a test
 // rather than a comment (test/tombstone.test.js).

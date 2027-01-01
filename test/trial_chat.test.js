@@ -451,23 +451,17 @@ test('chat: a paid user CAN chat', async () => {
   assert.equal(gemini.bodies.length, 1, 'a Pro user reaches Gemini');
 });
 
-// Cost cap: even for Pro users the endpoint must stop one account from
-// spending without bound. The per-minute window is 30, so request 31 within
-// a window and expect 429.
-test('chat: a per-user rate limit caps how much one account can spend', async () => {
+test('chat: a Pro account can use three chats per day', async () => {
   const pro = makeProUser();
-  for (let i = 0; i < 30; i++) gemini.replies.push('ok');
-
+  for (let i = 0; i < 3; i++) gemini.replies.push('ok');
   let last;
-  for (let i = 0; i < 31; i++) {
+  for (let i = 0; i < 4; i++) {
     last = makeRes();
     await callRoute('post', '/chat', makeReq({ message: `question ${i}`, phone: pro }), last);
   }
-
-  assert.equal(last.statusCode, 429, 'the 31st message inside a window is throttled');
-  assert.equal(last.payload.error, 'rate_limited');
-  assert.ok(last.headers['Retry-After'] !== undefined, 'Retry-After must be set');
-  assert.equal(gemini.bodies.length, 30, 'exactly the capped number reached Gemini');
+  assert.equal(last.statusCode, 429);
+  assert.equal(last.payload.error, 'daily_limit_reached');
+  assert.equal(gemini.bodies.length, 3);
 });
 
 test('chat: shared limiter outage fails closed before calling Gemini', async () => {
